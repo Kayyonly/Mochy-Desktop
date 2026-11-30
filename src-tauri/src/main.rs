@@ -770,6 +770,20 @@ fn main() {
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             menu::install(app.handle());
+
+            // On Windows the native title bar is visible by default even with
+            // titleBarStyle "Overlay" (which only affects macOS).  Disable
+            // decorations at runtime so only Mochy's custom controls remain.
+            // Resizing still works because WRY implements hit-testing for
+            // borderless resizable windows on Windows.
+            #[cfg(target_os = "windows")]
+            {
+                use tauri::Manager;
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_decorations(false);
+                }
+            }
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 youtube::proxy::start_proxy(proxy).await;
