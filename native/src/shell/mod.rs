@@ -639,7 +639,8 @@ impl Shell {
 
     // how long the event loop can sleep before the next frame, zero for live animations, a timer for slow ticks, none when idle
     pub fn next_wakeup(&self, ui: &Ui, viewport_h: f32, time: f32) -> Option<Duration> {
-        if self.onboarding.active() || !self.pending_images.is_empty() || self.full_open || self.full_progress.is_some() {
+        let closing_page = self.route_progress.is_none() && (self.closing_route.is_some() || (self.closing_artist.is_some() && self.route.is_none()));
+        if self.onboarding.active() || !self.pending_images.is_empty() || self.full_open || self.full_progress.is_some() || closing_page {
             return Some(Duration::ZERO);
         }
         let buffering = self.current.is_some() && (self.player.buffering() || !self.player.has_song()) && self.player.error().is_none();
@@ -1107,6 +1108,14 @@ impl Shell {
 
     #[allow(clippy::too_many_arguments)]
     fn page(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, main: Rect, content_x: f32, m: &Metrics, time: f32) {
+        // close on back click before reading the route or artist flags so the closing transition starts on this frame
+        if self.route.is_some() && ui.clicked(id("collection-back")) {
+            self.close_route();
+        } else if self.closing_route.is_none() && self.route.is_none() && self.artist.is_some() && ui.clicked(id("artist-back")) {
+            self.close_artist();
+        }
+        let page_state = (self.route.is_some(), self.artist.is_some(), self.search.category.is_some());
+
         let anim = settings_prefs::animations_enabled(&self.settings);
         let dur = if !anim {
             0.0
@@ -1155,6 +1164,11 @@ impl Shell {
                 scene.pop_transform();
                 scene.pop_clip();
             }
+        }
+
+        // keep redrawing if drawing a page opened or closed a layer after its flag was read
+        if (self.route.is_some(), self.artist.is_some(), self.search.category.is_some()) != page_state {
+            ui.keep_moving();
         }
     }
 
