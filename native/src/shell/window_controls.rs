@@ -19,8 +19,9 @@ pub enum WindowRequest {
     Close,
 }
 
-// how much room the buttons take from the right edge, so nothing else is drawn under them
+// how much room the buttons take from the top-right edge, so nothing else is drawn under them
 pub(crate) const WIDTH: f32 = BOX * 3.0 + RIGHT;
+pub(crate) const BOTTOM: f32 = MIDDLE + BOX * 0.5;
 
 pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
     if shell.mac {
