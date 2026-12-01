@@ -7,6 +7,8 @@ mod audio;
 mod backend;
 mod canvas;
 mod gfx;
+#[cfg(target_os = "linux")]
+mod gnome_panel;
 mod images;
 mod pages;
 mod shell;

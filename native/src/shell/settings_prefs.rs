@@ -127,6 +127,8 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Hide explicit songs", keywords: "explicit filter home", cat: Category::Behavior, sub: None },
     #[cfg(target_os = "linux")]
     SearchEntry { title: "Keep playing in tray when closed", keywords: "tray close background minimize indicator", cat: Category::Behavior, sub: None },
+    #[cfg(target_os = "linux")]
+    SearchEntry { title: "Show playback buttons in top bar", keywords: "tray panel gnome top bar pill buttons controls", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Cover rounding", keywords: "corner radius artwork", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Auto-advance Home hero", keywords: "hero carousel", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Animated ambient backdrop", keywords: "background colors", cat: Category::Appearance, sub: None },
@@ -329,6 +331,11 @@ pub(crate) fn canvas_background_enabled(s: &AppSettings) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn close_to_tray_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["behavior", "closeToTray"], true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn top_bar_controls_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["behavior", "topBarControls"], false)
 }
 
 pub(crate) fn auto_update_check(s: &AppSettings) -> bool {

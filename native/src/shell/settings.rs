@@ -152,7 +152,13 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let right = build_right_pane(shell, ui, &mut dirty_settings, &mut reset_defaults);
 
     if reset_defaults {
+        #[cfg(target_os = "linux")]
+        let was_top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
         shell.settings = AppSettings::default();
+        #[cfg(target_os = "linux")]
+        if was_top_bar {
+            shell.set_top_bar_controls(false, false);
+        }
         dirty_settings = true;
         shell.toast("All settings reset to default.".into());
     }
@@ -876,6 +882,24 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
             *dirty = true;
         }
         group = group.child(row_divider()).child(r_tray);
+
+        if crate::gnome_panel::is_gnome_session() {
+            let top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
+            let (r_bar, f_bar) = toggle_row(
+                ui,
+                id("bh-topbar"),
+                Some("play"),
+                "Show playback buttons in top bar (GNOME)",
+                top_bar,
+            );
+            if f_bar {
+                let next = !top_bar;
+                set_pref(&mut shell.settings, &["behavior", "topBarControls"], json!(next));
+                shell.set_top_bar_controls(next, true);
+                *dirty = true;
+            }
+            group = group.child(row_divider()).child(r_bar);
+        }
     }
 
     col()

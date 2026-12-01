@@ -7,8 +7,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Icon, Status, ToolTip, Tray, TrayMethods};
 use tokio::sync::{mpsc, watch};
 
-const ICON_32_PNG: &[u8] = include_bytes!("../assets/app-icons/32x32.png");
-const ICON_128_PNG: &[u8] = include_bytes!("../assets/app-icons/128x128.png");
+const MOCHY_TRAY_SVG: &str = include_str!("../assets/icons/mochy.svg");
 
 static TRAY_ICONS: LazyLock<Vec<Icon>> = LazyLock::new(decode_tray_icons);
 
@@ -33,6 +32,8 @@ pub struct TraySnapshot {
     pub can_next: bool,
     pub can_prev: bool,
     pub can_control: bool,
+    // hide the redundant tray icon while the GNOME top-bar pill is active on the panel
+    pub hide_icon: bool,
 }
 
 pub struct TrayService {
@@ -123,7 +124,11 @@ impl Tray for MochyTray {
     }
 
     fn status(&self) -> Status {
-        Status::Active
+        if self.snapshot.hide_icon {
+            Status::Passive
+        } else {
+            Status::Active
+        }
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -161,7 +166,10 @@ impl Tray for MochyTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items = Vec::new();
-        if self.snapshot.has_track && !self.snapshot.track_label.is_empty() {
+        if !self.snapshot.hide_icon
+            && self.snapshot.has_track
+            && !self.snapshot.track_label.is_empty()
+        {
             items.push(
                 StandardItem {
                     label: escape_dbusmenu_label(&truncate_label(&self.snapshot.track_label, 48)),
@@ -195,43 +203,47 @@ impl Tray for MochyTray {
             }
             .into(),
         );
-        items.push(MenuItem::Separator);
 
-        let (play_label, play_icon) = if self.snapshot.playing {
-            ("Pause", "media-playback-pause-symbolic")
-        } else {
-            ("Play", "media-playback-start-symbolic")
-        };
-        items.push(
-            StandardItem {
-                label: play_label.into(),
-                icon_name: play_icon.into(),
-                enabled: self.snapshot.can_control && self.snapshot.has_track,
-                activate: Box::new(|this: &mut Self| this.send(TrayCommand::PlayPause)),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            StandardItem {
-                label: "Next".into(),
-                icon_name: "media-skip-forward-symbolic".into(),
-                enabled: self.snapshot.can_control && self.snapshot.can_next,
-                activate: Box::new(|this: &mut Self| this.send(TrayCommand::Next)),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            StandardItem {
-                label: "Previous".into(),
-                icon_name: "media-skip-backward-symbolic".into(),
-                enabled: self.snapshot.can_control && self.snapshot.can_prev,
-                activate: Box::new(|this: &mut Self| this.send(TrayCommand::Previous)),
-                ..Default::default()
-            }
-            .into(),
-        );
+        if !self.snapshot.hide_icon {
+            items.push(MenuItem::Separator);
+
+            let (play_label, play_icon) = if self.snapshot.playing {
+                ("Pause", "media-playback-pause-symbolic")
+            } else {
+                ("Play", "media-playback-start-symbolic")
+            };
+            items.push(
+                StandardItem {
+                    label: play_label.into(),
+                    icon_name: play_icon.into(),
+                    enabled: self.snapshot.can_control && self.snapshot.has_track,
+                    activate: Box::new(|this: &mut Self| this.send(TrayCommand::PlayPause)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "Next".into(),
+                    icon_name: "media-skip-forward-symbolic".into(),
+                    enabled: self.snapshot.can_control && self.snapshot.can_next,
+                    activate: Box::new(|this: &mut Self| this.send(TrayCommand::Next)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "Previous".into(),
+                    icon_name: "media-skip-backward-symbolic".into(),
+                    enabled: self.snapshot.can_control && self.snapshot.can_prev,
+                    activate: Box::new(|this: &mut Self| this.send(TrayCommand::Previous)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
@@ -282,28 +294,43 @@ fn read_activation_token() -> Option<String> {
 }
 
 pub fn decode_tray_icons() -> Vec<Icon> {
-    [ICON_32_PNG, ICON_128_PNG]
+    let svg = MOCHY_TRAY_SVG.replace("currentColor", "#ffffff");
+    let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()) else {
+        return Vec::new();
+    };
+    [32u32, 64, 128]
         .into_iter()
-        .filter_map(decode_png_argb32)
+        .filter_map(|size| render_white_svg_argb32(&tree, size))
         .collect()
 }
 
-pub fn decode_png_argb32(bytes: &[u8]) -> Option<Icon> {
-    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
-    let (width, height) = img.dimensions();
-    let mut data = img.into_raw();
-    rgba_to_argb32(&mut data);
+fn render_white_svg_argb32(tree: &resvg::usvg::Tree, size: u32) -> Option<Icon> {
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let svg_size = tree.size();
+    let target = size as f32 * 0.80;
+    let fit = (target / svg_size.width()).min(target / svg_size.height());
+    let dx = (size as f32 - svg_size.width() * fit) * 0.5;
+    let dy = (size as f32 - svg_size.height() * fit) * 0.5;
+    resvg::render(
+        tree,
+        resvg::tiny_skia::Transform::from_row(fit, 0.0, 0.0, fit, dx, dy),
+        &mut pixmap.as_mut(),
+    );
+    // StatusNotifierItem expects straight (non-premultiplied) network-order ARGB32
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    for px in pixmap.data().chunks_exact(4) {
+        let alpha = px[3];
+        if alpha == 0 {
+            data.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            data.extend_from_slice(&[alpha, 255, 255, 255]);
+        }
+    }
     Some(Icon {
-        width: width as i32,
-        height: height as i32,
+        width: size as i32,
+        height: size as i32,
         data,
     })
-}
-
-pub fn rgba_to_argb32(pixels: &mut [u8]) {
-    for px in pixels.chunks_exact_mut(4) {
-        px.rotate_right(1);
-    }
 }
 
 pub fn escape_dbusmenu_label(label: &str) -> String {
@@ -335,19 +362,25 @@ mod tests {
     #[test]
     fn embedded_tray_icons_decode_as_argb32() {
         let icons = decode_tray_icons();
-        assert_eq!(icons.len(), 2);
+        assert_eq!(icons.len(), 3);
         assert_eq!((icons[0].width, icons[0].height), (32, 32));
-        assert_eq!((icons[1].width, icons[1].height), (128, 128));
+        assert_eq!((icons[1].width, icons[1].height), (64, 64));
+        assert_eq!((icons[2].width, icons[2].height), (128, 128));
         for icon in icons {
             assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+            let mut has_white = false;
+            let mut has_transparent = false;
+            for px in icon.data.chunks_exact(4) {
+                if px[0] == 0 {
+                    assert_eq!(px, [0, 0, 0, 0]);
+                    has_transparent = true;
+                } else {
+                    assert_eq!(&px[1..], [255, 255, 255]);
+                    has_white = true;
+                }
+            }
+            assert!(has_white && has_transparent);
         }
-    }
-
-    #[test]
-    fn rgba_to_argb32_swizzles_bytes() {
-        let mut buf = vec![10, 20, 30, 255, 1, 2, 3, 128];
-        rgba_to_argb32(&mut buf);
-        assert_eq!(buf, vec![255, 10, 20, 30, 128, 1, 2, 3]);
     }
 
     #[test]

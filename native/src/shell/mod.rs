@@ -182,13 +182,31 @@ pub struct Shell {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Default)]
 struct TrayState {
     service: Option<crate::tray::TrayService>,
+    gnome_panel: crate::gnome_panel::GnomePanel,
+    panel_extension_active: bool,
+    synced_top_bar_pref: bool,
     activation_token: Option<String>,
     window_visible: bool,
     window_focused: bool,
     last_sent: Option<crate::tray::TraySnapshot>,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for TrayState {
+    fn default() -> Self {
+        Self {
+            service: None,
+            gnome_panel: crate::gnome_panel::GnomePanel::new(),
+            panel_extension_active: false,
+            synced_top_bar_pref: false,
+            activation_token: None,
+            window_visible: false,
+            window_focused: false,
+            last_sent: None,
+        }
+    }
 }
 
 pub(crate) enum LyricsState {
@@ -561,6 +579,16 @@ impl Shell {
                 self.settings = s;
                 self.settings_ui.devices.device_name_synced = false;
                 self.apply_settings();
+                #[cfg(target_os = "linux")]
+                if self.tray.service.is_some() && !self.tray.synced_top_bar_pref {
+                    self.tray.synced_top_bar_pref = true;
+                    if settings_prefs::top_bar_controls_enabled(&self.settings) {
+                        self.tray.gnome_panel.sync(
+                            crate::gnome_panel::SyncMode::StartupEnable,
+                            self.wake.clone(),
+                        );
+                    }
+                }
                 self.maybe_check_update();
             }
             Reply::Storage(stats) => self.storage = stats,
@@ -1451,12 +1479,23 @@ impl Shell {
     pub fn start_tray(&mut self) {
         self.tray.window_visible = true;
         self.tray.window_focused = true;
+        self.tray
+            .gnome_panel
+            .sync(crate::gnome_panel::SyncMode::ProbeOnly, self.wake.clone());
         let initial = self.build_tray_snapshot();
         self.tray.last_sent = Some(initial.clone());
         self.tray.service = Some(crate::tray::TrayService::start(
             self.wake.clone(),
             initial,
         ));
+    }
+
+    pub(crate) fn set_top_bar_controls(&mut self, enable: bool, notify: bool) {
+        self.tray.synced_top_bar_pref = true;
+        self.tray.gnome_panel.sync(
+            crate::gnome_panel::SyncMode::SetEnabled { enable, notify },
+            self.wake.clone(),
+        );
     }
 
     pub fn set_tray_window_state(&mut self, visible: bool, focused: bool) {
@@ -1466,6 +1505,24 @@ impl Shell {
     }
 
     pub(crate) fn poll_tray(&mut self) {
+        let mut panel_changed = false;
+        let mut toasts = Vec::new();
+        for update in self.tray.gnome_panel.poll_updates() {
+            if self.tray.panel_extension_active != update.active {
+                self.tray.panel_extension_active = update.active;
+                panel_changed = true;
+            }
+            if let Some(msg) = update.toast {
+                toasts.push(msg);
+            }
+        }
+        for msg in toasts {
+            self.toast(msg);
+        }
+        if panel_changed {
+            self.sync_tray();
+        }
+
         let cmds: Vec<crate::tray::TrayCommand> = match self.tray.service.as_mut() {
             Some(service) => service.poll_commands().collect(),
             None => return,
@@ -1536,6 +1593,7 @@ impl Shell {
             can_next: self.can_go_next(),
             can_prev: has_track,
             can_control: !self.profiles.gate,
+            hide_icon: self.tray.panel_extension_active,
         }
     }
 }
