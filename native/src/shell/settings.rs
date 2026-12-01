@@ -157,7 +157,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         shell.settings = AppSettings::default();
         #[cfg(target_os = "linux")]
         if was_top_bar {
-            shell.set_top_bar_controls(false, false);
+            shell.set_top_bar_controls(false);
         }
         dirty_settings = true;
         shell.toast("All settings reset to default.".into());
@@ -357,9 +357,40 @@ pub(super) fn toggle_row<'a>(
     title: &'static str,
     on: bool,
 ) -> (El<'a>, bool) {
+    toggle_row_inner(ui, me, icon_name, title, None, on)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn toggle_row_note<'a>(
+    ui: &mut Ui,
+    me: Id,
+    icon_name: Option<&'static str>,
+    title: &'static str,
+    note: (&'static str, Color),
+    on: bool,
+) -> (El<'a>, bool) {
+    toggle_row_inner(ui, me, icon_name, title, Some(note), on)
+}
+
+fn toggle_row_inner<'a>(
+    ui: &mut Ui,
+    me: Id,
+    icon_name: Option<&'static str>,
+    title: &'static str,
+    note: Option<(&'static str, Color)>,
+    on: bool,
+) -> (El<'a>, bool) {
     let flipped = ui.clicked(me);
     let h = hover(ui, me);
-    let copy = col().grow(1.0).min_w(0.0).child(text(title, bold(14.0, TEXT)));
+    let copy = match note {
+        Some((msg, color)) => col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(title, bold(14.0, TEXT)))
+            .child(text(msg, font(11.5, color).lines(2))),
+        None => col().grow(1.0).min_w(0.0).child(text(title, bold(14.0, TEXT))),
+    };
     let mut r = row()
         .id(me)
         .w_full()
@@ -885,17 +916,25 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
 
         if crate::gnome_panel::is_gnome_session() {
             let top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
-            let (r_bar, f_bar) = toggle_row(
+            let note = if top_bar && shell.top_bar_extension_active() {
+                ("Active in your GNOME top bar", GREEN)
+            } else if top_bar {
+                ("Installed — log out and log back in once so GNOME loads it", Color::hex(0xfbbf24))
+            } else {
+                ("Shows Mochy, Previous, Play/Pause and Next in the top bar", TEXT_SECONDARY)
+            };
+            let (r_bar, f_bar) = toggle_row_note(
                 ui,
                 id("bh-topbar"),
                 Some("play"),
                 "Show playback buttons in top bar (GNOME)",
+                note,
                 top_bar,
             );
             if f_bar {
                 let next = !top_bar;
                 set_pref(&mut shell.settings, &["behavior", "topBarControls"], json!(next));
-                shell.set_top_bar_controls(next, true);
+                shell.set_top_bar_controls(next);
                 *dirty = true;
             }
             group = group.child(row_divider()).child(r_bar);

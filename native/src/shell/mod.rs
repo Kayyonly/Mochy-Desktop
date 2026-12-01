@@ -1490,12 +1490,15 @@ impl Shell {
         ));
     }
 
-    pub(crate) fn set_top_bar_controls(&mut self, enable: bool, notify: bool) {
+    pub(crate) fn top_bar_extension_active(&self) -> bool {
+        self.tray.panel_extension_active
+    }
+
+    pub(crate) fn set_top_bar_controls(&mut self, enable: bool) {
         self.tray.synced_top_bar_pref = true;
-        self.tray.gnome_panel.sync(
-            crate::gnome_panel::SyncMode::SetEnabled { enable, notify },
-            self.wake.clone(),
-        );
+        self.tray
+            .gnome_panel
+            .sync(crate::gnome_panel::SyncMode::SetEnabled(enable), self.wake.clone());
     }
 
     pub fn set_tray_window_state(&mut self, visible: bool, focused: bool) {

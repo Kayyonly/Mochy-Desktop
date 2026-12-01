@@ -20,7 +20,7 @@ pub struct PanelUpdate {
 pub enum SyncMode {
     ProbeOnly,
     StartupEnable,
-    SetEnabled { enable: bool, notify: bool },
+    SetEnabled(bool),
 }
 
 pub struct GnomePanel {
@@ -71,13 +71,8 @@ fn run_sync(mode: SyncMode) -> PanelUpdate {
     if !is_gnome_session() {
         return PanelUpdate {
             active: false,
-            toast: match mode {
-                SyncMode::SetEnabled {
-                    enable: true,
-                    notify: true,
-                } => Some("Top-bar controls require a GNOME desktop session.".into()),
-                _ => None,
-            },
+            toast: matches!(mode, SyncMode::SetEnabled(true))
+                .then(|| "Top-bar controls require a GNOME desktop session.".into()),
         };
     }
 
@@ -94,34 +89,24 @@ fn run_sync(mode: SyncMode) -> PanelUpdate {
                 toast: None,
             }
         }
-        SyncMode::SetEnabled { enable: true, notify } => {
+        SyncMode::SetEnabled(true) => {
             if let Err(err) = ensure_extension_installed() {
                 return PanelUpdate {
                     active: query_extension_active(),
-                    toast: notify.then(|| format!("Couldn't install top-bar extension ({err}).")),
+                    toast: Some(format!("Couldn't install top-bar extension ({err}).")),
                 };
             }
             enable_extension_with_gsettings_fallback();
-            let active = query_extension_active();
-            let toast = if notify {
-                if active {
-                    Some("Top-bar playback controls enabled.".into())
-                } else {
-                    Some("Top-bar extension installed. Log out and back in once to activate it.".into())
-                }
-            } else {
-                None
-            };
-            PanelUpdate { active, toast }
+            PanelUpdate {
+                active: query_extension_active(),
+                toast: None,
+            }
         }
-        SyncMode::SetEnabled {
-            enable: false,
-            notify,
-        } => {
+        SyncMode::SetEnabled(false) => {
             disable_extension_with_gsettings_fallback();
             PanelUpdate {
                 active: false,
-                toast: notify.then(|| "Top-bar playback controls disabled.".into()),
+                toast: None,
             }
         }
     }

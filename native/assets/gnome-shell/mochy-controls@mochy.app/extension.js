@@ -487,11 +487,16 @@ class MochyPanelPill extends PanelMenu.Button {
             this._state.canNext = false;
             this._state.canPrev = false;
             this._state.canControl = false;
-            this._applyState();
+            this._renderState();
         }
     }
 
     _applyState() {
+        this._renderState();
+        this._syncVisibility();
+    }
+
+    _renderState() {
         const label = truncateText(this._state.title, 22);
         if (this._state.hasTrack && label) {
             this._trackLabel.set_text(label);
@@ -508,7 +513,6 @@ class MochyPanelPill extends PanelMenu.Button {
         this._setBtnDim(this._playBtn, !(this._state.canControl && this._state.hasTrack));
         this._setBtnDim(this._prevBtn, !(this._state.canControl && this._state.canPrev));
         this._setBtnDim(this._nextBtn, !(this._state.canControl && this._state.canNext));
-        this._syncVisibility();
     }
 
     _setBtnDim(btn, disabled) {
@@ -556,8 +560,12 @@ class MochyPanelPill extends PanelMenu.Button {
             });
             return;
         }
-        if (this._mprisOwner)
+        if (this._mprisOwner) {
             dbusCall(MPRIS_BUS, MPRIS_PATH, MPRIS_ROOT_IFACE, 'Raise').catch(() => {});
+            return;
+        }
+        if (win && win.has_focus())
+            win.minimize();
     }
 
     _clickMenuId(id) {
