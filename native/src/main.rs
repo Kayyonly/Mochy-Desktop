@@ -12,6 +12,8 @@ mod pages;
 mod shell;
 mod theme;
 mod transport;
+#[cfg(target_os = "linux")]
+mod tray;
 mod ui;
 mod widgets;
 
@@ -22,7 +24,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, UserAttentionType, Window, WindowAttributes, WindowId};
 
 // the window's size and smallest size
 const WINDOW_WIDTH: f32 = 1240.0;
@@ -77,10 +79,15 @@ struct App {
     proxy: Arc<Mutex<EventLoopProxy<()>>>,
 }
 
-struct Running {
-    window: Arc<Window>,
+struct WindowView {
+    // drop the surface before the window so wgpu releases swapchain bindings before wl_surface
     surface: wgpu::Surface<'static>,
+    window: Arc<Window>,
     config: wgpu::SurfaceConfiguration,
+}
+
+struct Running {
+    view: Option<WindowView>,
     gpu: gfx::Gpu,
     renderer: gfx::Renderer,
     text: gfx::TextSystem,
@@ -90,7 +97,15 @@ struct Running {
     modifiers: ModifiersState,
     started: Instant,
     last_frame: Instant,
+    last_logical_size: LogicalSize<f32>,
+    last_scale: f64,
+    last_maximized: bool,
+    preferred_format: wgpu::TextureFormat,
+    focused: bool,
     occluded: bool,
+    // wayland pauses frame callbacks when minimized without Occluded events, so stalled redraws switch to background ticks
+    redraw_pending_since: Option<Instant>,
+    frame_stalled: bool,
     // set when input or backend replies land, or when animations want another frame right away
     dirty: bool,
     next_wake: Option<Instant>,
@@ -99,6 +114,7 @@ struct Running {
     // the resize edge under the pointer on a frameless window, and when the top strip was last pressed
     edge: Option<ResizeDirection>,
     chrome_pressed: Option<Instant>,
+    pending_show: Option<Option<String>>,
     close_requested: bool,
     // tells macos the app is busy while music plays, so a hidden window isn't put to sleep
     #[cfg(target_os = "macos")]
@@ -125,22 +141,39 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(r) = &mut self.running else { return };
-        let scale = r.window.scale_factor();
+        let Some(window) = r.view.as_ref().filter(|v| v.window.id() == id).map(|v| v.window.clone()) else {
+            return;
+        };
+        let scale = window.scale_factor();
+        r.last_scale = scale;
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                r.request_close();
+                if r.close_requested {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Resized(size) => r.resize(size.width, size.height),
             WindowEvent::ScaleFactorChanged { .. } => {
-                let size = r.window.inner_size();
+                let size = window.inner_size();
                 r.resize(size.width, size.height);
+            }
+            WindowEvent::Focused(focused) => {
+                r.focused = focused;
+                #[cfg(target_os = "linux")]
+                r.shell.set_tray_window_state(true, focused);
             }
             WindowEvent::Occluded(hidden) => {
                 r.occluded = hidden;
-                r.shell.set_hidden(hidden);
-                if !hidden {
+                if hidden {
+                    r.redraw_pending_since = None;
+                    r.frame_stalled = false;
+                } else {
                     r.dirty = true;
                 }
+                r.shell.set_hidden(hidden || r.frame_stalled);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = ((position.x / scale) as f32, (position.y / scale) as f32);
@@ -170,15 +203,15 @@ impl ApplicationHandler for App {
                 let on_chrome = r.ui.input.pointer.is_some_and(|(_, y)| y < DRAG_STRIP) && !r.ui.over_anything();
                 let edge = r.edge.filter(|_| down);
                 if let Some(edge) = edge {
-                    let _ = r.window.drag_resize_window(edge);
+                    let _ = window.drag_resize_window(edge);
                 } else if down && on_chrome {
                     // a second press soon after the first maximises, like double-clicking a title bar
                     let double = r.chrome_pressed.is_some_and(|at| at.elapsed() < DOUBLE_CLICK);
                     r.chrome_pressed = Some(Instant::now());
                     if double && !cfg!(target_os = "macos") {
-                        r.window.set_maximized(!r.window.is_maximized());
+                        window.set_maximized(!window.is_maximized());
                     } else {
-                        let _ = r.window.drag_window();
+                        let _ = window.drag_window();
                     }
                 } else {
                     r.ui.input.button(down);
@@ -263,8 +296,8 @@ impl ApplicationHandler for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         if let Some(r) = &mut self.running {
             r.dirty = true;
-            if !r.occluded {
-                r.window.request_redraw();
+            if r.view.is_some() && !r.occluded && !r.frame_stalled {
+                r.queue_redraw(Instant::now());
             }
         }
     }
@@ -278,29 +311,82 @@ impl ApplicationHandler for App {
         }
         #[cfg(target_os = "macos")]
         r.awake.set(r.shell.playing());
-        if r.occluded {
-            // nothing is drawn, but the music is still looked after
-            if !r.shell.needs_background() {
-                event_loop.set_control_flow(ControlFlow::Wait);
-                return;
-            }
-            let now = Instant::now();
-            if r.dirty || r.next_background.is_none_or(|at| now >= at) {
+        let now = Instant::now();
+        if r.view.is_some()
+            && !r.occluded
+            && !r.frame_stalled
+            && r.redraw_pending_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= BACKGROUND_TICK)
+        {
+            r.frame_stalled = true;
+            r.shell.set_hidden(true);
+            r.dirty = true;
+        }
+        if r.view.is_none() || r.occluded || r.frame_stalled {
+            // nothing is drawn, but the music and tray actions are still looked after
+            let active = r.shell.needs_background();
+            if r.dirty || (active && r.next_background.is_none_or(|at| now >= at)) {
                 r.dirty = false;
                 r.shell.background(r.started.elapsed().as_secs_f32());
-                r.next_background = Some(now + BACKGROUND_TICK);
+                r.apply_window_requests();
+                if r.close_requested {
+                    event_loop.exit();
+                    return;
+                }
+                if let Some(token) = r.pending_show.take() {
+                    r.show_window(event_loop, token);
+                }
+                r.next_background = r.shell.needs_background().then_some(now + BACKGROUND_TICK);
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(r.next_background.unwrap_or(now + BACKGROUND_TICK)));
-            return;
+            if r.view.is_none() || r.occluded || r.frame_stalled {
+                let wakeup = r
+                    .next_background
+                    .into_iter()
+                    .chain(r.redraw_pending_since.map(|at| at + BACKGROUND_TICK))
+                    .min();
+                if let Some(at) = wakeup {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                } else {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                }
+                return;
+            }
         }
-        let now = Instant::now();
+        #[cfg(target_os = "linux")]
+        if r.dirty {
+            // process tray commands right away even if a recent minimize paused wayland frame callbacks
+            r.shell.poll_tray();
+            r.shell.sync_tray();
+            r.apply_window_requests();
+            if r.close_requested {
+                event_loop.exit();
+                return;
+            }
+            if let Some(token) = r.pending_show.take() {
+                r.show_window(event_loop, token);
+            }
+            if r.view.is_none() || r.occluded {
+                let wakeup = r.shell.needs_background().then_some(now + BACKGROUND_TICK);
+                if let Some(at) = wakeup {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                } else {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                }
+                return;
+            }
+        }
         let due = r.next_wake.is_some_and(|at| now >= at);
         if r.dirty || due {
             r.dirty = false;
             r.next_wake = None;
-            r.window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Wait);
-        } else if let Some(at) = r.next_wake {
+            r.queue_redraw(now);
+        }
+        let deadline = r
+            .next_wake
+            .into_iter()
+            .chain(r.redraw_pending_since.map(|at| at + BACKGROUND_TICK))
+            .min();
+        if let Some(at) = deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -310,54 +396,25 @@ impl ApplicationHandler for App {
 
 impl Running {
     fn open(event_loop: &ActiveEventLoop, wake: backend::Wake) -> Result<Self, String> {
-        let attrs = Window::default_attributes()
-            .with_title("Mochy")
-            .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
-            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
-        // the mac keeps its own traffic lights, sitting on top of our content
-        #[cfg(target_os = "macos")]
-        let attrs = {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-            attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
-        };
-        // windows and linux draw their own window buttons, so the system's title bar goes, and the taskbar gets the app's icon
-        #[cfg(not(target_os = "macos"))]
-        let attrs = attrs.with_decorations(false).with_window_icon(window_icon());
-        #[cfg(target_os = "windows")]
-        let attrs = {
-            use winit::platform::windows::WindowAttributesExtWindows;
-            attrs.with_undecorated_shadow(true)
-        };
+        let logical = LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT);
+        let attrs = build_window_attributes(logical, false, None);
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("Couldn't open the window ({e})."))?);
         #[cfg(target_os = "macos")]
         style_macos_window(&window);
         let instance = gfx::Gpu::instance();
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("Couldn't draw into the window ({e})."))?;
         let gpu = gfx::Gpu::new(instance, Some(&surface))?;
-
-        let caps = surface.get_capabilities(&gpu.adapter);
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).or(caps.formats.first().copied()).ok_or("This window can't be drawn into.")?;
-        let size = window.inner_size();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
-            view_formats: vec![],
-        };
-        surface.configure(&gpu.device, &config);
+        let last_scale = window.scale_factor();
+        let view = configure_window_view(&gpu, window, surface, None)?;
+        let preferred_format = view.config.format;
 
         let text = gfx::TextSystem::new_fast(wake.clone());
         let mut renderer = gfx::Renderer::new(&gpu, &text);
-        let shell = shell::Shell::new(&gpu, &mut renderer, wake)?;
+        let mut shell = shell::Shell::new(&gpu, &mut renderer, wake)?;
+        #[cfg(target_os = "linux")]
+        shell.start_tray();
         Ok(Self {
-            window,
-            surface,
-            config,
+            view: Some(view),
             gpu,
             renderer,
             text,
@@ -367,12 +424,20 @@ impl Running {
             modifiers: ModifiersState::empty(),
             started: Instant::now(),
             last_frame: Instant::now(),
+            last_logical_size: logical,
+            last_scale,
+            last_maximized: false,
+            preferred_format,
+            focused: true,
             occluded: false,
+            redraw_pending_since: None,
+            frame_stalled: false,
             dirty: true,
             next_wake: None,
             next_background: None,
             edge: None,
             chrome_pressed: None,
+            pending_show: None,
             close_requested: false,
             #[cfg(target_os = "macos")]
             awake: mac_activity::Awake::default(),
@@ -386,8 +451,9 @@ impl Running {
             self.edge = None;
             return;
         }
-        let size = self.window.inner_size();
-        let scale = self.window.scale_factor() as f32;
+        let Some(view) = &self.view else { return };
+        let size = view.window.inner_size();
+        let scale = view.window.scale_factor() as f32;
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         let (left, right, top, bottom) = (x < RESIZE_EDGE, x > w - RESIZE_EDGE, y < RESIZE_EDGE, y > h - RESIZE_EDGE);
         let edge = match (left, right, top, bottom) {
@@ -410,7 +476,7 @@ impl Running {
                 Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
                 None => CursorIcon::Default,
             };
-            self.window.set_cursor(cursor);
+            view.window.set_cursor(cursor);
         }
     }
 
@@ -418,15 +484,35 @@ impl Running {
         if width == 0 || height == 0 {
             return;
         }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.gpu.device, &self.config);
-        self.dirty = true;
-        self.window.request_redraw();
+        if let Some(view) = &mut self.view {
+            let scale = view.window.scale_factor();
+            self.last_scale = scale;
+            if !view.window.is_maximized() {
+                self.last_logical_size = LogicalSize::new((width as f64 / scale) as f32, (height as f64 / scale) as f32);
+            }
+            view.config.width = width;
+            view.config.height = height;
+            view.surface.configure(&self.gpu.device, &view.config);
+            self.dirty = true;
+            self.queue_redraw(Instant::now());
+        }
+    }
+
+    fn queue_redraw(&mut self, now: Instant) {
+        if let Some(view) = &self.view {
+            self.redraw_pending_since.get_or_insert(now);
+            view.window.request_redraw();
+        }
     }
 
     fn frame(&mut self) {
+        let Some(view_state) = &mut self.view else { return };
         let now = Instant::now();
+        self.redraw_pending_since = None;
+        if self.frame_stalled {
+            self.frame_stalled = false;
+            self.shell.set_hidden(self.occluded);
+        }
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         let time = self.started.elapsed().as_secs_f32();
@@ -435,37 +521,36 @@ impl Running {
             self.dirty = true;
         }
         self.shell.pump(&self.gpu, &mut self.renderer);
-        let size = self.window.inner_size();
-        let scale = self.window.scale_factor() as f32;
+        let size = view_state.window.inner_size();
+        let scale = view_state.window.scale_factor() as f32;
         let (lw, lh) = (size.width as f32 / scale, size.height as f32 / scale);
         self.scene.begin(lw, lh, scale);
         self.ui.begin(time, dt);
         self.shell.frame(&mut self.ui, &mut self.scene, &mut self.text, time);
         let ui_moving = self.ui.end();
 
-        let frame = match self.surface.get_current_texture() {
+        let frame = match view_state.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.gpu.device, &self.config);
+                view_state.surface.configure(&self.gpu.device, &view_state.config);
                 self.dirty = true;
                 return;
             }
             _ => return,
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let target = Some((&view, self.config.format));
+        let target_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let target = Some((&target_view, view_state.config.format));
         self.renderer.render(&self.gpu, &mut self.scene, &mut self.text, size.width, size.height, target);
-        self.window.pre_present_notify();
+        view_state.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.shell.end_frame(&mut self.renderer);
-        self.shell.maximized = self.window.is_maximized();
-        match self.shell.window_request.take() {
-            Some(shell::WindowRequest::Minimize) => self.window.set_minimized(true),
-            Some(shell::WindowRequest::ToggleMaximize) => self.window.set_maximized(!self.window.is_maximized()),
-            Some(shell::WindowRequest::Close) => self.close_requested = true,
-            None => {}
-        }
+        self.apply_window_requests();
 
+        if self.view.is_none() || self.occluded {
+            self.dirty = false;
+            self.next_wake = None;
+            return;
+        }
         if ui_moving || self.close_requested {
             self.dirty = true;
             self.next_wake = None;
@@ -480,6 +565,203 @@ impl Running {
             self.next_wake = None;
         }
     }
+
+    fn request_close(&mut self) {
+        if self.shell.should_close_to_tray() {
+            self.hide_to_tray();
+        } else {
+            self.close_requested = true;
+        }
+    }
+
+    fn hide_to_tray(&mut self) {
+        let Some(view) = self.view.take() else { return };
+        self.last_maximized = view.window.is_maximized();
+        let size = view.window.inner_size();
+        let scale = view.window.scale_factor();
+        self.last_scale = scale;
+        if !self.last_maximized && size.width > 0 && size.height > 0 {
+            self.last_logical_size = LogicalSize::new((size.width as f64 / scale) as f32, (size.height as f64 / scale) as f32);
+        }
+        self.edge = None;
+        self.chrome_pressed = None;
+        self.modifiers = ModifiersState::empty();
+        self.focused = false;
+        self.redraw_pending_since = None;
+        self.frame_stalled = false;
+        self.dirty = false;
+        self.next_wake = None;
+        self.pending_show = None;
+        if is_wayland_window(&view.window) {
+            // winit ignores set_visible(false) on wayland, so dropping view destroys only the toplevel while keeping gpu and audio alive
+            drop(view);
+        } else {
+            view.window.set_visible(false);
+            self.occluded = true;
+            self.view = Some(view);
+        }
+        self.shell.set_hidden(true);
+        #[cfg(target_os = "linux")]
+        self.shell.set_tray_window_state(false, false);
+    }
+
+    fn show_window(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
+        if let Some(view) = &self.view {
+            let is_wayland = is_wayland_window(&view.window);
+            if is_wayland && self.frame_stalled && token.is_some() {
+                // recreate minimized wayland window so the compositor applies the fresh tray xdg activation token
+                self.view = None;
+            } else {
+                view.window.set_visible(true);
+                view.window.set_minimized(false);
+                view.window.focus_window();
+                if is_wayland {
+                    view.window.request_user_attention(Some(UserAttentionType::Critical));
+                }
+                self.occluded = false;
+                self.frame_stalled = false;
+                self.shell.set_hidden(false);
+                #[cfg(target_os = "linux")]
+                self.shell.set_tray_window_state(true, self.focused);
+                self.dirty = true;
+                self.queue_redraw(Instant::now());
+                return;
+            }
+        }
+        let attrs = build_window_attributes(self.last_logical_size, self.last_maximized, token);
+        let Ok(window) = event_loop.create_window(attrs).map(Arc::new) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        style_macos_window(&window);
+        let Ok(surface) = self.gpu.instance.create_surface(window.clone()) else {
+            return;
+        };
+        let Ok(view) = configure_window_view(&self.gpu, window, surface, Some(self.preferred_format)) else {
+            return;
+        };
+        self.view = Some(view);
+        self.last_frame = Instant::now();
+        self.focused = true;
+        self.occluded = false;
+        self.frame_stalled = false;
+        self.redraw_pending_since = None;
+        self.shell.set_hidden(false);
+        #[cfg(target_os = "linux")]
+        self.shell.set_tray_window_state(true, true);
+        self.dirty = true;
+        self.queue_redraw(Instant::now());
+    }
+
+    fn apply_window_requests(&mut self) {
+        if let Some(view) = &self.view {
+            self.shell.maximized = view.window.is_maximized();
+        }
+        match self.shell.window_request.take() {
+            Some(shell::WindowRequest::Minimize) => {
+                if let Some(view) = &self.view {
+                    view.window.set_minimized(true);
+                }
+            }
+            Some(shell::WindowRequest::ToggleMaximize) => {
+                if let Some(view) = &self.view {
+                    view.window.set_maximized(!view.window.is_maximized());
+                }
+            }
+            Some(shell::WindowRequest::Close) => self.request_close(),
+            Some(shell::WindowRequest::Hide) => self.hide_to_tray(),
+            Some(shell::WindowRequest::Show) => {
+                #[cfg(target_os = "linux")]
+                let token = self.shell.take_tray_activation_token();
+                #[cfg(not(target_os = "linux"))]
+                let token = None;
+                self.pending_show = Some(token);
+            }
+            Some(shell::WindowRequest::Quit) => self.close_requested = true,
+            None => {}
+        }
+    }
+}
+
+fn is_wayland_window(window: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::wayland::WindowExtWayland;
+        window.xdg_toplevel().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+fn build_window_attributes(
+    size: LogicalSize<f32>,
+    maximized: bool,
+    activation_token: Option<String>,
+) -> WindowAttributes {
+    let attrs = Window::default_attributes()
+        .with_title("Mochy")
+        .with_inner_size(size)
+        .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
+        .with_maximized(maximized);
+    // the mac keeps its own traffic lights, sitting on top of our content
+    #[cfg(target_os = "macos")]
+    let attrs = {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+    };
+    // windows and linux draw their own window buttons, so the system's title bar goes, and the taskbar gets the app's icon
+    #[cfg(not(target_os = "macos"))]
+    let attrs = attrs.with_decorations(false).with_window_icon(window_icon());
+    #[cfg(target_os = "linux")]
+    let attrs = {
+        use winit::platform::wayland::WindowAttributesExtWayland;
+        let attrs = attrs.with_name("mochy", "mochy");
+        if let Some(token) = activation_token {
+            use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+            attrs.with_activation_token(winit::window::ActivationToken::from_raw(token))
+        } else {
+            attrs
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = activation_token;
+    #[cfg(target_os = "windows")]
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attrs.with_undecorated_shadow(true)
+    };
+    attrs
+}
+
+fn configure_window_view(
+    gpu: &gfx::Gpu,
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    preferred_format: Option<wgpu::TextureFormat>,
+) -> Result<WindowView, String> {
+    let caps = surface.get_capabilities(&gpu.adapter);
+    let format = preferred_format
+        .filter(|f| caps.formats.contains(f))
+        .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+        .or_else(|| caps.formats.first().copied())
+        .ok_or("This window can't be drawn into.")?;
+    let size = window.inner_size();
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        width: size.width.max(1),
+        height: size.height.max(1),
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
+        view_formats: vec![],
+    };
+    surface.configure(&gpu.device, &config);
+    Ok(WindowView { surface, window, config })
 }
 
 // macos naps apps whose windows are hidden, which held back the next song, so an activity held while playing keeps it awake

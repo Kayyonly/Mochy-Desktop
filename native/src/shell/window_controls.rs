@@ -17,6 +17,9 @@ pub enum WindowRequest {
     Minimize,
     ToggleMaximize,
     Close,
+    Show,
+    Hide,
+    Quit,
 }
 
 // how much room the buttons take from the right edge, so nothing else is drawn under them

@@ -125,6 +125,8 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "High quality bloom", keywords: "glow bloom lyrics", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Data saver", keywords: "bandwidth low", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Hide explicit songs", keywords: "explicit filter home", cat: Category::Behavior, sub: None },
+    #[cfg(target_os = "linux")]
+    SearchEntry { title: "Keep playing in tray when closed", keywords: "tray close background minimize indicator", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Cover rounding", keywords: "corner radius artwork", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Auto-advance Home hero", keywords: "hero carousel", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Animated ambient backdrop", keywords: "background colors", cat: Category::Appearance, sub: None },
@@ -322,6 +324,11 @@ pub(crate) fn crossfade_secs(s: &AppSettings) -> f32 {
 // the canvas also moves behind the player as its background, not only in the cover's square
 pub(crate) fn canvas_background_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["nowPlaying", "canvasBackground"], true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn close_to_tray_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["behavior", "closeToTray"], true)
 }
 
 pub(crate) fn auto_update_check(s: &AppSettings) -> bool {

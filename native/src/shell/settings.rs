@@ -866,10 +866,22 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         *dirty = true;
     }
 
+    let mut group = card_group().child(r_data).child(row_divider()).child(r_exp);
+    #[cfg(target_os = "linux")]
+    {
+        let close_to_tray = crate::shell::settings_prefs::close_to_tray_enabled(&shell.settings);
+        let (r_tray, f_tray) = toggle_row(ui, id("bh-tray"), Some("winMin"), "Keep playing in tray when closed", close_to_tray);
+        if f_tray {
+            set_pref(&mut shell.settings, &["behavior", "closeToTray"], json!(!close_to_tray));
+            *dirty = true;
+        }
+        group = group.child(row_divider()).child(r_tray);
+    }
+
     col()
         .w_full()
         .child(page_title("App behaviour"))
-        .child(card_group().child(r_data).child(row_divider()).child(r_exp))
+        .child(group)
 }
 
 // customisation

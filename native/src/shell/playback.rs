@@ -229,6 +229,11 @@ impl Shell {
         self.push_player_mirror(true);
     }
 
+    pub fn can_go_next(&self) -> bool {
+        self.index + 1 < self.queue.len()
+            || (autoplay_enabled(&self.settings) && self.current.is_some())
+    }
+
     pub fn next(&mut self) {
         if self.index + 1 < self.queue.len() {
             self.play_index(self.index + 1);

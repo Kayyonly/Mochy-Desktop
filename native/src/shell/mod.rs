@@ -177,6 +177,18 @@ pub struct Shell {
     artist_canvas_image: Option<crate::gfx::ImageId>,
     backend: Backend,
     images: Images,
+    #[cfg(target_os = "linux")]
+    tray: TrayState,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct TrayState {
+    service: Option<crate::tray::TrayService>,
+    activation_token: Option<String>,
+    window_visible: bool,
+    window_focused: bool,
+    last_sent: Option<crate::tray::TraySnapshot>,
 }
 
 pub(crate) enum LyricsState {
@@ -319,6 +331,8 @@ impl Shell {
             artist_canvas_image: None,
             backend,
             images: Images::default(),
+            #[cfg(target_os = "linux")]
+            tray: TrayState::default(),
         })
     }
 
@@ -398,6 +412,8 @@ impl Shell {
     }
 
     fn pump_budget(&mut self, gpu: &Gpu, renderer: &mut Renderer, max_uploads: usize) {
+        #[cfg(target_os = "linux")]
+        self.poll_tray();
         // compile the full player's warp and lyrics bloom shaders only once they're actually needed
         if self.warp.is_none() && (self.full_open || self.full_progress.is_some()) {
             if let Ok(shader) = renderer.shader(gpu, include_str!("../shaders/warp.agsl")) {
@@ -615,6 +631,8 @@ impl Shell {
 
     // keeps the music going while the window is hidden, taking the backend's answers and the player's news with nothing drawn
     pub fn background(&mut self, time: f32) {
+        #[cfg(target_os = "linux")]
+        self.poll_tray();
         let replies: Vec<Reply> = self.backend.replies().collect();
         for reply in replies {
             self.take_reply(reply);
@@ -622,6 +640,8 @@ impl Shell {
         self.take_side_replies();
         self.tick_playback(time);
         self.tick_clock(time);
+        #[cfg(target_os = "linux")]
+        self.sync_tray();
     }
 
     // the window was covered, minimised or shown again, and animated covers rest while nobody can see them
@@ -896,6 +916,29 @@ impl Shell {
         profiles::draw_gate(self, ui, scene, text, m.width, m.height);
         window_controls::draw(self, ui, scene, text, m.width);
         self.push_player_mirror(false);
+        #[cfg(target_os = "linux")]
+        self.sync_tray();
+    }
+
+    pub fn should_close_to_tray(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            settings_prefs::close_to_tray_enabled(&self.settings)
+                && self
+                    .tray
+                    .service
+                    .as_ref()
+                    .is_some_and(crate::tray::TrayService::is_online)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn take_tray_activation_token(&mut self) -> Option<String> {
+        self.tray.activation_token.take()
     }
 
     // keyboard shortcuts, true when one was used
@@ -1399,6 +1442,100 @@ impl Shell {
         if let Some(page) = self.route.as_ref() {
             let back = page.back_button(ui, back_x, m.corner_top + 4.0);
             ui.render(scene, text, div().w_full().h_full().child(back), main);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Shell {
+    pub fn start_tray(&mut self) {
+        self.tray.window_visible = true;
+        self.tray.window_focused = true;
+        let initial = self.build_tray_snapshot();
+        self.tray.last_sent = Some(initial.clone());
+        self.tray.service = Some(crate::tray::TrayService::start(
+            self.wake.clone(),
+            initial,
+        ));
+    }
+
+    pub fn set_tray_window_state(&mut self, visible: bool, focused: bool) {
+        self.tray.window_visible = visible;
+        self.tray.window_focused = focused;
+        self.sync_tray();
+    }
+
+    pub(crate) fn poll_tray(&mut self) {
+        let cmds: Vec<crate::tray::TrayCommand> = match self.tray.service.as_mut() {
+            Some(service) => service.poll_commands().collect(),
+            None => return,
+        };
+        for cmd in cmds {
+            match cmd {
+                crate::tray::TrayCommand::ShowWindow(token) => {
+                    self.tray.activation_token = token;
+                    self.window_request = Some(WindowRequest::Show);
+                }
+                crate::tray::TrayCommand::HideWindow => {
+                    self.window_request = Some(WindowRequest::Hide);
+                }
+                crate::tray::TrayCommand::ToggleWindow(token) => {
+                    if self.tray.window_visible && self.tray.window_focused {
+                        self.window_request = Some(WindowRequest::Hide);
+                    } else {
+                        self.tray.activation_token = token;
+                        self.window_request = Some(WindowRequest::Show);
+                    }
+                }
+                crate::tray::TrayCommand::Quit => {
+                    self.window_request = Some(WindowRequest::Quit);
+                }
+                playback_cmd if self.profiles.gate => {
+                    let _ = playback_cmd;
+                }
+                crate::tray::TrayCommand::PlayPause => self.toggle_play(),
+                crate::tray::TrayCommand::Next => self.next(),
+                crate::tray::TrayCommand::Previous => self.previous(),
+            }
+        }
+    }
+
+    pub(crate) fn sync_tray(&mut self) {
+        if self.tray.service.is_none() {
+            return;
+        }
+        let snapshot = self.build_tray_snapshot();
+        if self.tray.last_sent.as_ref() != Some(&snapshot) {
+            self.tray.last_sent = Some(snapshot.clone());
+            if let Some(service) = &self.tray.service {
+                service.publish(snapshot);
+            }
+        }
+    }
+
+    fn build_tray_snapshot(&self) -> crate::tray::TraySnapshot {
+        let has_track = self.current.is_some();
+        let track_label = self
+            .current
+            .as_ref()
+            .map(|s| {
+                let artists = s.artist_names();
+                if artists.is_empty() {
+                    s.title.clone()
+                } else {
+                    format!("{} — {artists}", s.title)
+                }
+            })
+            .unwrap_or_default();
+        crate::tray::TraySnapshot {
+            window_visible: self.tray.window_visible,
+            window_focused: self.tray.window_focused,
+            playing: self.playing(),
+            has_track,
+            track_label,
+            can_next: self.can_go_next(),
+            can_prev: has_track,
+            can_control: !self.profiles.gate,
         }
     }
 }

@@ -44,6 +44,10 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # the exe's icon in explorer and the taskbar
 winresource = { version = "0.1", default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# pure-rust d-bus statusnotifieritem tray without pulling gtk or appindicator C libraries
+ksni = "0.3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # finder style unified toolbar inset for the macos traffic lights, already pulled in by winit
 objc2 = "0.6"
