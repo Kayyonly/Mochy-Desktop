@@ -186,6 +186,9 @@ pub struct AppSettings {
     pub audio_quality: String,
     #[serde(default = "default_extra_prefs")]
     pub prefs: serde_json::Value,
+    // selected audio output device name (empty means use system default)
+    #[serde(default)]
+    pub audio_output_device: String,
 }
 
 impl Default for AppSettings {
@@ -215,6 +218,7 @@ impl Default for AppSettings {
             hero_auto_turn: true,
             audio_quality: default_audio_quality(),
             prefs: default_extra_prefs(),
+            audio_output_device: String::new(),
         }
     }
 }

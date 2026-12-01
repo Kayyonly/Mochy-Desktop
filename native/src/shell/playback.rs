@@ -44,6 +44,11 @@ pub(crate) struct PlayQueue {
 }
 
 impl Shell {
+    // Track the last systemic audio error to avoid reporting it repeatedly
+    pub(crate) fn has_systemic_audio_error(&self, message: &str) -> bool {
+        message.contains("sound output") || message.contains("Couldn't set up playback")
+    }
+
     // plays a song on its own (or sends it to the remote device when steering one), and youtube's radio fills the queue behind it once it arrives
     pub fn pick(&mut self, song: SongItem) {
         if let Some(name) = self.steering_remote_name() {
@@ -179,7 +184,14 @@ impl Shell {
     fn start_index(&mut self, index: usize, fresh: bool) {
         let Some(song) = self.queue.get(index).cloned() else { return };
         self.index = index;
-        self.reported = None;
+        // Only clear reported error if it's not a systemic audio error that would affect all songs
+        if let Some(ref err) = self.reported {
+            if !self.has_systemic_audio_error(err) {
+                self.reported = None;
+            }
+        } else {
+            self.reported = None;
+        }
         self.play.stall = None;
         // a song already handed to the player for the crossfade starts straight from what it has
         let promoted = !fresh && self.play.queued_id.as_deref() == Some(song.id.as_str()) && self.player.play_queued();
@@ -453,7 +465,11 @@ impl Shell {
         let title = self.current.as_ref().map_or("This song".to_string(), |s| s.title.clone());
         self.player.stop();
         self.play.want_now = None;
-        let auto_skip = !pref_bool(&self.settings, &["playback", "disableAutoSkip"], false);
+        
+        // Check if this is a systemic audio output error that will affect all songs
+        let is_systemic_audio_error = self.has_systemic_audio_error(&message);
+        
+        let auto_skip = !pref_bool(&self.settings, &["playback", "disableAutoSkip"], false) && !is_systemic_audio_error;
         if auto_skip && self.index + 1 < self.queue.len() {
             self.alert = Some(Alert::problem(format!("Skipped \u{201c}{title}\u{201d}"), format!("{message} The next song is playing instead."), vec![AlertAction::Retry, AlertAction::Dismiss]));
             self.alert_song = Some(self.index);
