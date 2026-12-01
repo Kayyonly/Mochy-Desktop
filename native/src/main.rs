@@ -42,6 +42,23 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 // the strip along the top that drags the window, matching finder's 52pt unified toolbar on mac
 const DRAG_STRIP: f32 = if cfg!(target_os = "macos") { 52.0 } else { 44.0 };
 
+// wayland touchpads report smaller unaccelerated pixel deltas without os inertia, so scale and glide them on linux
+const LINUX_PIXEL_SCROLL_SCALE: f32 = 3.3;
+
+fn map_scroll_delta(delta: MouseScrollDelta, scale: f64, linux: bool) -> (f32, f32, bool, Option<(f32, f32)>) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0, false, None),
+        MouseScrollDelta::PixelDelta(p) => {
+            let (raw_dx, raw_dy) = (-(p.x / scale) as f32, -(p.y / scale) as f32);
+            if linux {
+                (raw_dx * LINUX_PIXEL_SCROLL_SCALE, raw_dy * LINUX_PIXEL_SCROLL_SCALE, false, Some((raw_dx, raw_dy)))
+            } else {
+                (raw_dx, raw_dy, true, Some((raw_dx, raw_dy)))
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--audio-check") {
@@ -186,10 +203,10 @@ impl ApplicationHandler for App {
                 r.dirty = true;
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy, direct) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0, false),
-                    MouseScrollDelta::PixelDelta(p) => (-(p.x / scale) as f32, -(p.y / scale) as f32, true),
-                };
+                let (dx, dy, direct, swipe) = map_scroll_delta(delta, scale, cfg!(target_os = "linux"));
+                if let Some((sx, sy)) = swipe {
+                    r.ui.input.swiped(sx, sy);
+                }
                 // a plain mouse wheel moves shelves sideways while shift is held, like in a browser
                 let (dx, dy) = if r.modifiers.shift_key() && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
                 r.ui.input.scrolled(dx, dy, direct);
@@ -847,5 +864,25 @@ fn audio_check() -> Result<(), String> {
             return Err(format!("nothing played within 40s (picked: {picked}, position {:.2}s)", shell.player.position()));
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn linux_pixel_scroll_scales_and_glides_while_preserving_unscaled_swipe() {
+        let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(-8.0, -12.0));
+        assert_eq!(map_scroll_delta(delta, 2.0, true), (13.2, 19.8, false, Some((4.0, 6.0))));
+        assert_eq!(map_scroll_delta(delta, 2.0, false), (4.0, 6.0, true, Some((4.0, 6.0))));
+    }
+
+    #[test]
+    fn line_scroll_stays_identical_across_platforms() {
+        let delta = MouseScrollDelta::LineDelta(0.0, -1.0);
+        assert_eq!(map_scroll_delta(delta, 1.5, true), (-0.0, 48.0, false, None));
+        assert_eq!(map_scroll_delta(delta, 1.5, false), (-0.0, 48.0, false, None));
     }
 }

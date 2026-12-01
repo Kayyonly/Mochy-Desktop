@@ -13,6 +13,9 @@ pub struct Input {
     pub wheel: f32,
     pub scroll_x_direct: f32,
     pub scroll_direct: f32,
+    // unscaled pixel deltas from a trackpad, so swipe-back only reads gestures and keeps its physical travel
+    pub swipe_x: f32,
+    pub swipe_y: f32,
     // a right click (or a two-finger click, or ctrl-click on a mac) since the last frame, for menus
     pub secondary: bool,
     // the mouse's own back button since the last frame
@@ -54,6 +57,11 @@ impl Input {
         }
     }
 
+    pub fn swiped(&mut self, dx: f32, dy: f32) {
+        self.swipe_x += dx;
+        self.swipe_y += dy;
+    }
+
     // combined horizontal scroll delta this frame, for gestures like turning the hero
     pub fn raw_scroll_x(&self) -> f32 {
         self.scroll_x_direct + self.wheel_x
@@ -72,6 +80,8 @@ impl Input {
         self.wheel = 0.0;
         self.scroll_x_direct = 0.0;
         self.scroll_direct = 0.0;
+        self.swipe_x = 0.0;
+        self.swipe_y = 0.0;
         self.typed.clear();
         self.backspace = false;
         self.enter = false;
