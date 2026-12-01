@@ -8,6 +8,8 @@ mod backend;
 mod canvas;
 mod gfx;
 mod images;
+#[cfg(target_os = "linux")]
+mod mpris;
 mod pages;
 mod shell;
 mod theme;
@@ -22,7 +24,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, UserAttentionType, Window, WindowId};
 
 // the window's size and smallest size
 const WINDOW_WIDTH: f32 = 1240.0;
@@ -91,6 +93,9 @@ struct Running {
     started: Instant,
     last_frame: Instant,
     occluded: bool,
+    // wayland pauses frame callbacks when minimized without Occluded events, so a stalled redraw switches to background ticks
+    redraw_pending_since: Option<Instant>,
+    frame_stalled: bool,
     // set when input or backend replies land, or when animations want another frame right away
     dirty: bool,
     next_wake: Option<Instant>,
@@ -137,10 +142,13 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Occluded(hidden) => {
                 r.occluded = hidden;
-                r.shell.set_hidden(hidden);
-                if !hidden {
+                if hidden {
+                    r.redraw_pending_since = None;
+                    r.frame_stalled = false;
+                } else {
                     r.dirty = true;
                 }
+                r.shell.set_hidden(hidden || r.frame_stalled);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = ((position.x / scale) as f32, (position.y / scale) as f32);
@@ -199,6 +207,12 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 // the mac's command key, ctrl everywhere else
                 let cmd = if cfg!(target_os = "macos") { r.modifiers.super_key() } else { r.modifiers.control_key() };
+                if let Some(media_key) = media_shortcut(&event.logical_key) {
+                    if !event.repeat && r.shell.shortcut(media_key, false, false) {
+                        r.dirty = true;
+                    }
+                    return;
+                }
                 if r.ui.has_focus() {
                     match &event.logical_key {
                         Key::Named(NamedKey::Backspace) => {
@@ -263,8 +277,8 @@ impl ApplicationHandler for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         if let Some(r) = &mut self.running {
             r.dirty = true;
-            if !r.occluded {
-                r.window.request_redraw();
+            if !r.occluded && !r.frame_stalled {
+                r.queue_redraw(Instant::now());
             }
         }
     }
@@ -278,29 +292,68 @@ impl ApplicationHandler for App {
         }
         #[cfg(target_os = "macos")]
         r.awake.set(r.shell.playing());
-        if r.occluded {
-            // nothing is drawn, but the music is still looked after
-            if !r.shell.needs_background() {
+        let now = Instant::now();
+        if !r.occluded
+            && !r.frame_stalled
+            && r.redraw_pending_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= BACKGROUND_TICK)
+        {
+            r.frame_stalled = true;
+            r.shell.set_hidden(true);
+            r.dirty = true;
+        }
+        if r.occluded || r.frame_stalled {
+            // nothing is drawn, but the music and mpris controls are still looked after
+            let active = r.shell.needs_background();
+            if !active && !r.dirty {
                 event_loop.set_control_flow(ControlFlow::Wait);
                 return;
             }
-            let now = Instant::now();
-            if r.dirty || r.next_background.is_none_or(|at| now >= at) {
+            if r.dirty || (active && r.next_background.is_none_or(|at| now >= at)) {
                 r.dirty = false;
                 r.shell.background(r.started.elapsed().as_secs_f32());
-                r.next_background = Some(now + BACKGROUND_TICK);
+                r.apply_window_requests();
+                if r.close_requested {
+                    event_loop.exit();
+                    return;
+                }
+                r.next_background = r.shell.needs_background().then_some(now + BACKGROUND_TICK);
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(r.next_background.unwrap_or(now + BACKGROUND_TICK)));
+            let wakeup = r
+                .next_background
+                .into_iter()
+                .chain(r.redraw_pending_since.map(|at| at + BACKGROUND_TICK))
+                .min();
+            if let Some(at) = wakeup {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
             return;
         }
-        let now = Instant::now();
+        #[cfg(target_os = "linux")]
+        if r.dirty {
+            // run mpris commands immediately even if minimizing just paused wayland frame callbacks
+            r.shell.poll_mpris();
+            r.shell.sync_mpris();
+            r.apply_window_requests();
+            if r.close_requested {
+                event_loop.exit();
+                return;
+            }
+        }
         let due = r.next_wake.is_some_and(|at| now >= at);
         if r.dirty || due {
             r.dirty = false;
             r.next_wake = None;
-            r.window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Wait);
-        } else if let Some(at) = r.next_wake {
+            r.queue_redraw(now);
+        }
+        let deadline = r
+            .next_wake
+            .into_iter()
+            .chain(r.redraw_pending_since.map(|at| at + BACKGROUND_TICK))
+            .min();
+        if let Some(at) = deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -323,6 +376,12 @@ impl Running {
         // windows and linux draw their own window buttons, so the system's title bar goes, and the taskbar gets the app's icon
         #[cfg(not(target_os = "macos"))]
         let attrs = attrs.with_decorations(false).with_window_icon(window_icon());
+        // wayland needs an explicit app_id matching mochy.desktop so compositor shells focus and iconify notifications properly
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attrs.with_name("mochy", "mochy")
+        };
         #[cfg(target_os = "windows")]
         let attrs = {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -353,7 +412,9 @@ impl Running {
 
         let text = gfx::TextSystem::new_fast(wake.clone());
         let mut renderer = gfx::Renderer::new(&gpu, &text);
-        let shell = shell::Shell::new(&gpu, &mut renderer, wake)?;
+        let mut shell = shell::Shell::new(&gpu, &mut renderer, wake)?;
+        #[cfg(target_os = "linux")]
+        shell.start_mpris();
         Ok(Self {
             window,
             surface,
@@ -368,6 +429,8 @@ impl Running {
             started: Instant::now(),
             last_frame: Instant::now(),
             occluded: false,
+            redraw_pending_since: None,
+            frame_stalled: false,
             dirty: true,
             next_wake: None,
             next_background: None,
@@ -422,11 +485,16 @@ impl Running {
         self.config.height = height;
         self.surface.configure(&self.gpu.device, &self.config);
         self.dirty = true;
-        self.window.request_redraw();
+        self.queue_redraw(Instant::now());
     }
 
     fn frame(&mut self) {
         let now = Instant::now();
+        self.redraw_pending_since = None;
+        if self.frame_stalled {
+            self.frame_stalled = false;
+            self.shell.set_hidden(self.occluded);
+        }
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         let time = self.started.elapsed().as_secs_f32();
@@ -458,13 +526,7 @@ impl Running {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.shell.end_frame(&mut self.renderer);
-        self.shell.maximized = self.window.is_maximized();
-        match self.shell.window_request.take() {
-            Some(shell::WindowRequest::Minimize) => self.window.set_minimized(true),
-            Some(shell::WindowRequest::ToggleMaximize) => self.window.set_maximized(!self.window.is_maximized()),
-            Some(shell::WindowRequest::Close) => self.close_requested = true,
-            None => {}
-        }
+        self.apply_window_requests();
 
         if ui_moving || self.close_requested {
             self.dirty = true;
@@ -479,6 +541,49 @@ impl Running {
         } else {
             self.next_wake = None;
         }
+    }
+
+    fn queue_redraw(&mut self, now: Instant) {
+        self.redraw_pending_since.get_or_insert(now);
+        self.window.request_redraw();
+    }
+
+    fn apply_window_requests(&mut self) {
+        self.shell.maximized = self.window.is_maximized();
+        match self.shell.window_request.take() {
+            Some(shell::WindowRequest::Minimize) => self.window.set_minimized(true),
+            Some(shell::WindowRequest::ToggleMaximize) => {
+                self.window.set_maximized(!self.window.is_maximized());
+            }
+            Some(shell::WindowRequest::Close) => self.close_requested = true,
+            Some(shell::WindowRequest::Raise) => {
+                self.window.set_minimized(false);
+                self.window.set_visible(true);
+                self.window.focus_window();
+                #[cfg(target_os = "linux")]
+                if winit::platform::wayland::WindowExtWayland::xdg_toplevel(&*self.window).is_some() {
+                    self.window.request_user_attention(Some(UserAttentionType::Critical));
+                }
+                self.occluded = false;
+                self.frame_stalled = false;
+                self.shell.set_hidden(false);
+                self.dirty = true;
+                self.queue_redraw(Instant::now());
+            }
+            None => {}
+        }
+    }
+}
+
+fn media_shortcut(key: &Key) -> Option<&'static str> {
+    match key {
+        Key::Named(NamedKey::MediaPlayPause) => Some("media_play_pause"),
+        Key::Named(NamedKey::MediaPlay) => Some("media_play"),
+        Key::Named(NamedKey::MediaPause) => Some("media_pause"),
+        Key::Named(NamedKey::MediaStop) => Some("media_stop"),
+        Key::Named(NamedKey::MediaTrackNext) => Some("media_next"),
+        Key::Named(NamedKey::MediaTrackPrevious) => Some("media_prev"),
+        _ => None,
     }
 }
 

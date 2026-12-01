@@ -217,16 +217,62 @@ impl Shell {
     }
 
     pub fn toggle_play(&mut self) {
+        if self.playing() {
+            self.pause_playback();
+        } else {
+            self.resume_or_retry();
+        }
+    }
+
+    pub fn resume_or_retry(&mut self) {
         if self.current.is_none() {
             return;
         }
-        // after a song failed nothing is loaded, so play tries it again
+        // after a song failed or stopped nothing is loaded, so play tries it again
         if !self.player.has_song() && self.play.want_now.is_none() {
             self.start_index(self.index, true);
             return;
         }
-        self.player.set_paused(!self.player.paused());
+        if self.player.paused() {
+            self.player.set_paused(false);
+            self.push_player_mirror(true);
+        }
+    }
+
+    pub fn pause_playback(&mut self) {
+        if self.current.is_none() || self.player.paused() {
+            return;
+        }
+        self.player.set_paused(true);
         self.push_player_mirror(true);
+    }
+
+    pub fn stop_playback(&mut self) {
+        if self.current.is_none() && !self.player.has_song() && self.play.want_now.is_none() {
+            return;
+        }
+        self.player.stop();
+        self.play.want_now = None;
+        self.play.want_next = None;
+        self.play.queued_id = None;
+        self.clear_mpris_seek_hold();
+        self.push_player_mirror(true);
+    }
+
+    pub fn seek_to(&mut self, secs: f64) {
+        let dur = self.player.duration();
+        let target = if dur > 0.0 {
+            secs.clamp(0.0, dur)
+        } else {
+            secs.max(0.0)
+        };
+        self.player.seek(target);
+        self.note_mpris_seek(target);
+    }
+
+    pub fn can_go_next(&self) -> bool {
+        self.index + 1 < self.queue.len()
+            || (autoplay_enabled(&self.settings) && self.current.is_some())
     }
 
     pub fn next(&mut self) {
@@ -240,7 +286,7 @@ impl Shell {
 
     pub fn previous(&mut self) {
         if self.player.position() > RESTART_AFTER || self.index == 0 {
-            self.player.seek(0.0);
+            self.seek_to(0.0);
         } else {
             self.play_index(self.index - 1);
         }
@@ -376,7 +422,7 @@ impl Shell {
         }
         if self.player.take_ended() {
             if self.repeat {
-                self.player.seek(0.0);
+                self.seek_to(0.0);
             } else if self.index + 1 < self.queue.len() {
                 self.next();
             } else if autoplay_enabled(&self.settings) {

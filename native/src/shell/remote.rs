@@ -45,7 +45,7 @@ pub(super) fn handle_command(shell: &mut Shell, cmd: serde_json::Value) {
             let pos = cmd.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0);
             shell.play_list_local(songs, index);
             if pos > 0.5 {
-                shell.player.seek(pos);
+                shell.seek_to(pos);
             }
             shell.toast(format!("Playing from {from}."));
         }
@@ -99,7 +99,7 @@ pub(super) fn handle_command(shell: &mut Shell, cmd: serde_json::Value) {
                 "previous" => shell.previous(),
                 "seek" => {
                     if let Some(pos) = cmd.get("position").and_then(|v| v.as_f64()) {
-                        shell.player.seek(pos.max(0.0));
+                        shell.seek_to(pos);
                     }
                 }
                 "like" => {

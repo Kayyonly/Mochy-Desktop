@@ -197,6 +197,10 @@ impl Player {
         self.shared.crossfade_ms.load(Ordering::Acquire) as f32 / 1000.0
     }
 
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
         self.shared.gain.store(self.volume.to_bits(), Ordering::Release);
