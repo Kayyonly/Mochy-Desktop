@@ -181,12 +181,11 @@ impl Tray for MochyTray {
             items.push(MenuItem::Separator);
         }
 
-        let (vis_label, vis_icon, hide_action) =
-            if self.snapshot.window_visible && self.snapshot.window_focused {
-                ("Hide Mochy", "view-conceal-symbolic", true)
-            } else {
-                ("Show Mochy", "view-restore-symbolic", false)
-            };
+        let (vis_label, vis_icon, hide_action) = if self.snapshot.window_visible {
+            ("Hide Mochy", "view-conceal-symbolic", true)
+        } else {
+            ("Show Mochy", "view-restore-symbolic", false)
+        };
         items.push(
             StandardItem {
                 label: vis_label.into(),
@@ -408,5 +407,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_tooltip(&playing), "Bairan — Banjaare");
+    }
+
+    #[test]
+    fn menu_label_follows_window_visibility_even_when_unfocused() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let online = Arc::new(AtomicBool::new(true));
+        let mut tray = MochyTray {
+            snapshot: TraySnapshot {
+                window_visible: true,
+                window_focused: false,
+                hide_icon: true,
+                ..Default::default()
+            },
+            cmd_tx: tx,
+            wake,
+            online,
+        };
+        let label = |items: Vec<MenuItem<MochyTray>>| match items.into_iter().next() {
+            Some(MenuItem::Standard(item)) => item.label,
+            _ => panic!("expected first item to be standard menu item"),
+        };
+        assert_eq!(label(tray.menu()), "Hide Mochy");
+        tray.snapshot.window_visible = false;
+        assert_eq!(label(tray.menu()), "Show Mochy");
     }
 }

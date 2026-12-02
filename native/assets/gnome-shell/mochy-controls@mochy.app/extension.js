@@ -79,6 +79,10 @@ class MochyPanelPill extends PanelMenu.Button {
         this._mprisPropsSub = 0;
         this._dbusSub = 0;
         this._watcherSub = 0;
+        this._focusWindowSub = 0;
+        this._mochyWasFocused = false;
+        this._mochyBlurredAt = 0;
+        this._menuIsHide = false;
 
         this._state = {
             playing: false,
@@ -89,13 +93,22 @@ class MochyPanelPill extends PanelMenu.Button {
             canControl: false,
             volume: 1.0,
             menuIds: {
-                toggle: null,
+                hide: null,
+                show: null,
                 play: null,
                 next: null,
                 prev: null,
                 quit: null,
             },
         };
+
+        this._focusWindowSub = global.display.connect('notify::focus-window', () => {
+            const focused = global.display.focus_window;
+            const isMochy = this._isMochyWindow(focused);
+            if (!isMochy && this._mochyWasFocused)
+                this._mochyBlurredAt = GLib.get_monotonic_time();
+            this._mochyWasFocused = isMochy;
+        });
 
         this._buildUi();
         this._buildMenu();
@@ -206,7 +219,12 @@ class MochyPanelPill extends PanelMenu.Button {
 
     _buildMenu() {
         this._toggleItem = new PopupMenu.PopupMenuItem('Show Mochy');
-        this._toggleItem.connect('activate', () => this._toggleWindow());
+        this._toggleItem.connect('activate', () => {
+            if (this._menuIsHide)
+                this._hideWindow();
+            else
+                this._showWindow();
+        });
         this.menu.addMenuItem(this._toggleItem);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -223,8 +241,8 @@ class MochyPanelPill extends PanelMenu.Button {
 
     _syncMenuLabels() {
         const win = this._findMochyWindow();
-        const visibleFocused = win !== null && win.has_focus();
-        this._toggleItem.label.set_text(visibleFocused ? 'Hide Mochy' : 'Show Mochy');
+        this._menuIsHide = win !== null && !win.minimized;
+        this._toggleItem.label.set_text(this._menuIsHide ? 'Hide Mochy' : 'Show Mochy');
     }
 
     _startDbus() {
@@ -360,7 +378,7 @@ class MochyPanelPill extends PanelMenu.Button {
         this._menuSignalIds = [];
         this._sniDest = dest;
         if (!dest) {
-            this._state.menuIds = {toggle: null, play: null, next: null, prev: null, quit: null};
+            this._state.menuIds = {hide: null, show: null, play: null, next: null, prev: null, quit: null};
             return;
         }
         this._menuSignalIds.push(
@@ -434,7 +452,7 @@ class MochyPanelPill extends PanelMenu.Button {
                 '(u(ia{sv}av))'
             );
             const [_rev, root] = res.deepUnpack();
-            const ids = {toggle: null, play: null, next: null, prev: null, quit: null};
+            const ids = {hide: null, show: null, play: null, next: null, prev: null, quit: null};
             let trackTitle = '';
             let playEnabled = false;
             let isPlaying = false;
@@ -445,8 +463,10 @@ class MochyPanelPill extends PanelMenu.Button {
                 const [id, rawProps, children] = node;
                 const label = (rawProps.label?.deepUnpack?.() ?? '').replace(/__/g, '_');
                 const enabled = rawProps.enabled?.deepUnpack?.() ?? true;
-                if (label === 'Show Mochy' || label === 'Hide Mochy')
-                    ids.toggle = id;
+                if (label === 'Hide Mochy')
+                    ids.hide = id;
+                else if (label === 'Show Mochy')
+                    ids.show = id;
                 else if (label === 'Play' || label === 'Pause') {
                     ids.play = id;
                     playEnabled = enabled;
@@ -528,6 +548,14 @@ class MochyPanelPill extends PanelMenu.Button {
             btn.remove_style_class_name('mochy-btn-disabled');
     }
 
+    _isMochyWindow(win) {
+        if (!win)
+            return false;
+        const appId = win.get_gtk_application_id?.() ?? '';
+        const wmClass = win.get_wm_class?.() ?? '';
+        return appId === 'mochy' || wmClass.toLowerCase() === 'mochy';
+    }
+
     _findMochyWindow() {
         const app = Shell.AppSystem.get_default().lookup_app('mochy.desktop');
         if (app) {
@@ -537,20 +565,40 @@ class MochyPanelPill extends PanelMenu.Button {
         }
         for (const actor of global.get_window_actors()) {
             const win = actor.meta_window;
-            if (!win)
-                continue;
-            const appId = win.get_gtk_application_id?.() ?? '';
-            const wmClass = win.get_wm_class?.() ?? '';
-            if (appId === 'mochy' || wmClass.toLowerCase() === 'mochy')
+            if (this._isMochyWindow(win))
                 return win;
         }
         return null;
     }
 
-    _toggleWindow() {
+    _hideWindow() {
+        if (this._sniDest && this._state.menuIds.hide !== null) {
+            this._clickMenuId(this._state.menuIds.hide);
+            return;
+        }
+        if (this._sniDest && this._mochyWasFocused) {
+            dbusCall(
+                this._sniDest,
+                SNI_PATH,
+                SNI_IFACE,
+                'Activate',
+                GLib.Variant.new('(ii)', [0, 0])
+            ).catch(() => {});
+            return;
+        }
         const win = this._findMochyWindow();
-        if (win && !win.has_focus()) {
+        if (win && !win.minimized)
+            win.minimize();
+    }
+
+    _showWindow() {
+        const win = this._findMochyWindow();
+        if (win) {
             Main.activateWindow(win);
+            return;
+        }
+        if (this._sniDest && this._state.menuIds.show !== null) {
+            this._clickMenuId(this._state.menuIds.show);
             return;
         }
         if (this._sniDest) {
@@ -566,12 +614,21 @@ class MochyPanelPill extends PanelMenu.Button {
             });
             return;
         }
-        if (this._mprisOwner) {
+        if (this._mprisOwner)
             dbusCall(MPRIS_BUS, MPRIS_PATH, MPRIS_ROOT_IFACE, 'Raise').catch(() => {});
+    }
+
+    _toggleWindow() {
+        const win = this._findMochyWindow();
+        if (win && !win.minimized) {
+            const recentlyFocused = (GLib.get_monotonic_time() - this._mochyBlurredAt) < 1000000;
+            if (win.has_focus() || recentlyFocused)
+                this._hideWindow();
+            else
+                Main.activateWindow(win);
             return;
         }
-        if (win && win.has_focus())
-            win.minimize();
+        this._showWindow();
     }
 
     _clickMenuId(id) {
@@ -651,6 +708,10 @@ class MochyPanelPill extends PanelMenu.Button {
     destroy() {
         this._destroyed = true;
         const bus = Gio.DBus.session;
+        if (this._focusWindowSub) {
+            global.display.disconnect(this._focusWindowSub);
+            this._focusWindowSub = 0;
+        }
         if (this._dbusSub)
             bus.signal_unsubscribe(this._dbusSub);
         if (this._watcherSub)
