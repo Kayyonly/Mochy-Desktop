@@ -300,6 +300,20 @@ mod tests {
         assert!(!EXTENSION_JS.trim().is_empty());
         assert!(!STYLESHEET_CSS.trim().is_empty());
         assert!(MOCHY_SYMBOLIC_SVG.contains("<svg"));
+        assert!(MOCHY_SYMBOLIC_SVG.contains("fill="));
+        assert!(!MOCHY_SYMBOLIC_SVG.contains("stroke="));
+        // Verify symbolic SVG stays hollow inside even when rendered directly with filled paths
+        let tree = resvg::usvg::Tree::from_str(MOCHY_SYMBOLIC_SVG, &resvg::usvg::Options::default())
+            .expect("symbolic svg parses");
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(64, 64).expect("pixmap");
+        let fit = (64.0 / tree.size().width()).min(64.0 / tree.size().height());
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(fit, fit),
+            &mut pixmap.as_mut(),
+        );
+        let center_idx = (32 * 64 + 32) * 4;
+        assert_eq!(pixmap.data()[center_idx + 3], 0);
     }
 
     #[test]
