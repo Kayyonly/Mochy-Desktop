@@ -1540,12 +1540,7 @@ impl Shell {
                     self.window_request = Some(WindowRequest::Hide);
                 }
                 crate::tray::TrayCommand::ToggleWindow(token) => {
-                    if self.tray.window_visible && self.tray.window_focused {
-                        self.window_request = Some(WindowRequest::Hide);
-                    } else {
-                        self.tray.activation_token = token;
-                        self.window_request = Some(WindowRequest::Show);
-                    }
+                    self.window_request = Some(tray_toggle_window_request(&mut self.tray, token));
                 }
                 crate::tray::TrayCommand::Quit => {
                     self.window_request = Some(WindowRequest::Quit);
@@ -1598,6 +1593,42 @@ impl Shell {
             can_control: !self.profiles.gate,
             hide_icon: self.tray.panel_extension_active,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tray_toggle_window_request(tray: &mut TrayState, token: Option<String>) -> WindowRequest {
+    if tray.window_visible {
+        WindowRequest::Hide
+    } else {
+        tray.activation_token = token;
+        WindowRequest::Show
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_window_hides_even_when_panel_focus_left_window_unfocused() {
+        let mut tray = TrayState {
+            window_visible: true,
+            window_focused: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            tray_toggle_window_request(&mut tray, Some("tok-1".into())),
+            WindowRequest::Hide
+        );
+        assert_eq!(tray.activation_token, None);
+
+        tray.window_visible = false;
+        assert_eq!(
+            tray_toggle_window_request(&mut tray, Some("tok-2".into())),
+            WindowRequest::Show
+        );
+        assert_eq!(tray.activation_token.as_deref(), Some("tok-2"));
     }
 }
 
