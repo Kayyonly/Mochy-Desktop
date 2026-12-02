@@ -102,6 +102,10 @@ class MochyPanelPill extends PanelMenu.Button {
         this._startDbus();
     }
 
+    _loadIcon(name) {
+        return Gio.icon_new_for_string(`${this._extPath}/icons/${name}.svg`);
+    }
+
     _buildUi() {
         this._box = new St.BoxLayout({
             style_class: 'mochy-panel-box',
@@ -109,11 +113,13 @@ class MochyPanelPill extends PanelMenu.Button {
         });
         this.add_child(this._box);
 
-        const iconPath = `${this._extPath}/icons/mochy-symbolic.svg`;
+        this._playGicon = this._loadIcon('play-symbolic');
+        this._pauseGicon = this._loadIcon('pause-symbolic');
+
         this._logoIcon = new St.Icon({
-            gicon: Gio.icon_new_for_string(iconPath),
+            gicon: this._loadIcon('mochy-symbolic'),
             style_class: 'system-status-icon',
-            icon_size: 16,
+            icon_size: 15,
         });
         this._trackLabel = new St.Label({
             style_class: 'mochy-track-label',
@@ -133,9 +139,9 @@ class MochyPanelPill extends PanelMenu.Button {
         this._logoBtn.connect('clicked', () => this._toggleWindow());
 
         this._prevIcon = new St.Icon({
-            icon_name: 'media-skip-backward-symbolic',
+            gicon: this._loadIcon('prev-symbolic'),
             style_class: 'system-status-icon',
-            icon_size: 15,
+            icon_size: 14,
         });
         this._prevBtn = this._makeButton(this._prevIcon, 'Previous track');
         this._prevBtn.connect('clicked', () => {
@@ -144,9 +150,9 @@ class MochyPanelPill extends PanelMenu.Button {
         });
 
         this._playIcon = new St.Icon({
-            icon_name: 'media-playback-start-symbolic',
+            gicon: this._playGicon,
             style_class: 'system-status-icon',
-            icon_size: 15,
+            icon_size: 14,
         });
         this._playBtn = this._makeButton(this._playIcon, 'Play or pause');
         this._playBtn.connect('clicked', () => {
@@ -155,9 +161,9 @@ class MochyPanelPill extends PanelMenu.Button {
         });
 
         this._nextIcon = new St.Icon({
-            icon_name: 'media-skip-forward-symbolic',
+            gicon: this._loadIcon('next-symbolic'),
             style_class: 'system-status-icon',
-            icon_size: 15,
+            icon_size: 14,
         });
         this._nextBtn = this._makeButton(this._nextIcon, 'Next track');
         this._nextBtn.connect('clicked', () => {
@@ -497,7 +503,7 @@ class MochyPanelPill extends PanelMenu.Button {
     }
 
     _renderState() {
-        const label = truncateText(this._state.title, 22);
+        const label = truncateText(this._state.title, 14);
         if (this._state.hasTrack && label) {
             this._trackLabel.set_text(label);
             this._trackLabel.visible = true;
@@ -506,9 +512,9 @@ class MochyPanelPill extends PanelMenu.Button {
             this._trackLabel.visible = false;
         }
 
-        this._playIcon.icon_name = this._state.playing
-            ? 'media-playback-pause-symbolic'
-            : 'media-playback-start-symbolic';
+        this._playIcon.gicon = this._state.playing
+            ? this._pauseGicon
+            : this._playGicon;
 
         this._setBtnDim(this._playBtn, !(this._state.canControl && this._state.hasTrack));
         this._setBtnDim(this._prevBtn, !(this._state.canControl && this._state.canPrev));

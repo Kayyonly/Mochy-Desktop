@@ -9,6 +9,25 @@ const EXTENSION_JS: &str = include_str!("../assets/gnome-shell/mochy-controls@mo
 const STYLESHEET_CSS: &str = include_str!("../assets/gnome-shell/mochy-controls@mochy.app/stylesheet.css");
 const MOCHY_SYMBOLIC_SVG: &str =
     include_str!("../assets/gnome-shell/mochy-controls@mochy.app/icons/mochy-symbolic.svg");
+const PREV_SYMBOLIC_SVG: &str =
+    include_str!("../assets/gnome-shell/mochy-controls@mochy.app/icons/prev-symbolic.svg");
+const PLAY_SYMBOLIC_SVG: &str =
+    include_str!("../assets/gnome-shell/mochy-controls@mochy.app/icons/play-symbolic.svg");
+const PAUSE_SYMBOLIC_SVG: &str =
+    include_str!("../assets/gnome-shell/mochy-controls@mochy.app/icons/pause-symbolic.svg");
+const NEXT_SYMBOLIC_SVG: &str =
+    include_str!("../assets/gnome-shell/mochy-controls@mochy.app/icons/next-symbolic.svg");
+
+const EXTENSION_FILES: &[(&str, &str)] = &[
+    ("metadata.json", METADATA_JSON),
+    ("extension.js", EXTENSION_JS),
+    ("stylesheet.css", STYLESHEET_CSS),
+    ("icons/mochy-symbolic.svg", MOCHY_SYMBOLIC_SVG),
+    ("icons/prev-symbolic.svg", PREV_SYMBOLIC_SVG),
+    ("icons/play-symbolic.svg", PLAY_SYMBOLIC_SVG),
+    ("icons/pause-symbolic.svg", PAUSE_SYMBOLIC_SVG),
+    ("icons/next-symbolic.svg", NEXT_SYMBOLIC_SVG),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelUpdate {
@@ -142,10 +161,9 @@ pub fn ensure_extension_installed() -> Result<PathBuf, String> {
 }
 
 pub fn install_extension_at(dir: &Path) -> Result<(), String> {
-    write_if_changed(&dir.join("metadata.json"), METADATA_JSON)?;
-    write_if_changed(&dir.join("extension.js"), EXTENSION_JS)?;
-    write_if_changed(&dir.join("stylesheet.css"), STYLESHEET_CSS)?;
-    write_if_changed(&dir.join("icons/mochy-symbolic.svg"), MOCHY_SYMBOLIC_SVG)?;
+    for &(rel, content) in EXTENSION_FILES {
+        write_if_changed(&dir.join(rel), content)?;
+    }
     Ok(())
 }
 
@@ -299,9 +317,17 @@ mod tests {
         assert!(versions.iter().any(|v| v.as_str() == Some("50")));
         assert!(!EXTENSION_JS.trim().is_empty());
         assert!(!STYLESHEET_CSS.trim().is_empty());
-        assert!(MOCHY_SYMBOLIC_SVG.contains("<svg"));
-        assert!(MOCHY_SYMBOLIC_SVG.contains("fill="));
-        assert!(!MOCHY_SYMBOLIC_SVG.contains("stroke="));
+        for svg in [
+            MOCHY_SYMBOLIC_SVG,
+            PREV_SYMBOLIC_SVG,
+            PLAY_SYMBOLIC_SVG,
+            PAUSE_SYMBOLIC_SVG,
+            NEXT_SYMBOLIC_SVG,
+        ] {
+            assert!(svg.contains("<svg"));
+            assert!(svg.contains("fill="));
+            assert!(!svg.contains("stroke="));
+        }
         // Verify symbolic SVG stays hollow inside even when rendered directly with filled paths
         let tree = resvg::usvg::Tree::from_str(MOCHY_SYMBOLIC_SVG, &resvg::usvg::Options::default())
             .expect("symbolic svg parses");
@@ -321,10 +347,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mochy-gnome-ext-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         install_extension_at(&root).expect("install bundle");
-        assert!(root.join("metadata.json").is_file());
-        assert!(root.join("extension.js").is_file());
-        assert!(root.join("stylesheet.css").is_file());
-        assert!(root.join("icons/mochy-symbolic.svg").is_file());
+        for &(rel, _) in EXTENSION_FILES {
+            assert!(root.join(rel).is_file(), "missing {rel}");
+        }
         // second write should stay idempotent
         install_extension_at(&root).expect("idempotent reinstall");
         let _ = std::fs::remove_dir_all(&root);
