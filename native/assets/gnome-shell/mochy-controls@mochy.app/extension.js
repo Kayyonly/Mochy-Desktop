@@ -9,6 +9,7 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const MPRIS_BUS = 'org.mpris.MediaPlayer2.mochy';
 const MPRIS_PATH = '/org/mpris/MediaPlayer2';
@@ -62,8 +63,8 @@ function truncateText(text, maxChars) {
 const MochyPanelPill = GObject.registerClass(
 class MochyPanelPill extends PanelMenu.Button {
     _init(extPath) {
-        // dontCreateMenu = true omits PanelMenu's dropdown entirely; logo clicks toggle window directly
-        super._init(0.5, 'Mochy', true);
+        // Right-click opens Quit-only dropdown; left-click on pill buttons runs directly
+        super._init(0.5, 'Mochy', false);
         this.visible = false;
         this.add_style_class_name('mochy-panel-pill');
 
@@ -94,10 +95,12 @@ class MochyPanelPill extends PanelMenu.Button {
                 play: null,
                 next: null,
                 prev: null,
+                quit: null,
             },
         };
 
         this._buildUi();
+        this._buildMenu();
         this._startDbus();
     }
 
@@ -189,6 +192,10 @@ class MochyPanelPill extends PanelMenu.Button {
         });
         btn.connect('button-press-event', (_actor, event) => {
             const button = event.get_button();
+            if (button === Clutter.BUTTON_SECONDARY) {
+                this.menu.toggle();
+                return Clutter.EVENT_STOP;
+            }
             if (button === Clutter.BUTTON_MIDDLE) {
                 if (this._state.canControl && this._state.hasTrack)
                     this._sendPlayPause();
@@ -197,6 +204,12 @@ class MochyPanelPill extends PanelMenu.Button {
             return Clutter.EVENT_PROPAGATE;
         });
         return btn;
+    }
+
+    _buildMenu() {
+        this._quitItem = new PopupMenu.PopupMenuItem('Quit Mochy');
+        this._quitItem.connect('activate', () => this._sendQuit().catch(() => {}));
+        this.menu.addMenuItem(this._quitItem);
     }
 
     _startDbus() {
@@ -332,7 +345,7 @@ class MochyPanelPill extends PanelMenu.Button {
         this._menuSignalIds = [];
         this._sniDest = dest;
         if (!dest) {
-            this._state.menuIds = {hide: null, show: null, play: null, next: null, prev: null};
+            this._state.menuIds = {hide: null, show: null, play: null, next: null, prev: null, quit: null};
             return;
         }
         this._menuSignalIds.push(
@@ -406,7 +419,7 @@ class MochyPanelPill extends PanelMenu.Button {
                 '(u(ia{sv}av))'
             );
             const [_rev, root] = res.deepUnpack();
-            const ids = {hide: null, show: null, play: null, next: null, prev: null};
+            const ids = {hide: null, show: null, play: null, next: null, prev: null, quit: null};
             let trackTitle = '';
             let playEnabled = false;
             let isPlaying = false;
@@ -438,7 +451,9 @@ class MochyPanelPill extends PanelMenu.Button {
                 } else if (label === 'Previous') {
                     ids.prev = id;
                     prevEnabled = enabled;
-                } else if (id > 0 && !enabled && label && label !== 'Quit') {
+                } else if (label === 'Quit') {
+                    ids.quit = id;
+                } else if (id > 0 && !enabled && label) {
                     trackTitle = label.split(' — ')[0];
                 }
                 for (const child of (children ?? []))
@@ -467,6 +482,7 @@ class MochyPanelPill extends PanelMenu.Button {
         const shouldShow = !!(this._mprisOwner || this._sniDest);
         this.visible = shouldShow;
         if (!shouldShow) {
+            this.menu.close();
             this._state.playing = false;
             this._state.hasTrack = false;
             this._state.title = '';
@@ -547,7 +563,7 @@ class MochyPanelPill extends PanelMenu.Button {
         return true;
     }
 
-    async _triggerMenuOrActivate(key) {
+    async _tryMenuId(key) {
         if (!this._sniDest)
             return false;
         const id = this._state.menuIds[key];
@@ -563,11 +579,19 @@ class MochyPanelPill extends PanelMenu.Button {
                         await this._clickMenuId(refreshed);
                         return true;
                     } catch {
-                        // Fall back to SNI Activate when MenuBar event fails
+                        // Caller falls back when MenuBar event fails
                     }
                 }
             }
         }
+        return false;
+    }
+
+    async _triggerMenuOrActivate(key) {
+        if (!this._sniDest)
+            return false;
+        if (await this._tryMenuId(key))
+            return true;
         try {
             await dbusCall(
                 this._sniDest,
@@ -644,6 +668,13 @@ class MochyPanelPill extends PanelMenu.Button {
             return;
         }
         this._clickMenuId(this._state.menuIds.prev).catch(() => {});
+    }
+
+    async _sendQuit() {
+        if (await this._tryMenuId('quit'))
+            return;
+        if (this._mprisOwner)
+            dbusCall(MPRIS_BUS, MPRIS_PATH, MPRIS_ROOT_IFACE, 'Quit').catch(() => {});
     }
 
     _onScroll(event) {
