@@ -189,7 +189,6 @@ struct TrayState {
     synced_top_bar_pref: bool,
     activation_token: Option<String>,
     window_visible: bool,
-    window_focused: bool,
     last_sent: Option<crate::tray::TraySnapshot>,
 }
 
@@ -203,7 +202,6 @@ impl Default for TrayState {
             synced_top_bar_pref: false,
             activation_token: None,
             window_visible: false,
-            window_focused: false,
             last_sent: None,
         }
     }
@@ -1478,7 +1476,6 @@ impl Shell {
 impl Shell {
     pub fn start_tray(&mut self) {
         self.tray.window_visible = true;
-        self.tray.window_focused = true;
         self.tray
             .gnome_panel
             .sync(crate::gnome_panel::SyncMode::ProbeOnly, self.wake.clone());
@@ -1501,9 +1498,8 @@ impl Shell {
             .sync(crate::gnome_panel::SyncMode::SetEnabled(enable), self.wake.clone());
     }
 
-    pub fn set_tray_window_state(&mut self, visible: bool, focused: bool) {
+    pub fn set_tray_window_visible(&mut self, visible: bool) {
         self.tray.window_visible = visible;
-        self.tray.window_focused = focused;
         self.sync_tray();
     }
 
@@ -1584,7 +1580,6 @@ impl Shell {
             .unwrap_or_default();
         crate::tray::TraySnapshot {
             window_visible: self.tray.window_visible,
-            window_focused: self.tray.window_focused,
             playing: self.playing(),
             has_track,
             track_label,
@@ -1611,10 +1606,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_window_hides_even_when_panel_focus_left_window_unfocused() {
+    fn toggle_window_hides_whenever_window_is_visible() {
         let mut tray = TrayState {
             window_visible: true,
-            window_focused: false,
             ..Default::default()
         };
         assert_eq!(

@@ -25,7 +25,6 @@ pub enum TrayCommand {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraySnapshot {
     pub window_visible: bool,
-    pub window_focused: bool,
     pub playing: bool,
     pub has_track: bool,
     pub track_label: String,
@@ -292,7 +291,7 @@ fn read_activation_token() -> Option<String> {
     })
 }
 
-pub fn decode_tray_icons() -> Vec<Icon> {
+fn decode_tray_icons() -> Vec<Icon> {
     let svg = MOCHY_TRAY_SVG.replace("currentColor", "#ffffff");
     let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()) else {
         return Vec::new();
@@ -332,11 +331,11 @@ fn render_white_svg_argb32(tree: &resvg::usvg::Tree, size: u32) -> Option<Icon> 
     })
 }
 
-pub fn escape_dbusmenu_label(label: &str) -> String {
+fn escape_dbusmenu_label(label: &str) -> String {
     label.replace('_', "__")
 }
 
-pub fn truncate_label(label: &str, max_chars: usize) -> String {
+fn truncate_label(label: &str, max_chars: usize) -> String {
     let mut chars = label.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -346,7 +345,7 @@ pub fn truncate_label(label: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn format_tooltip(snapshot: &TraySnapshot) -> String {
+fn format_tooltip(snapshot: &TraySnapshot) -> String {
     if snapshot.has_track && !snapshot.track_label.is_empty() {
         snapshot.track_label.clone()
     } else {
@@ -410,14 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn menu_label_follows_window_visibility_even_when_unfocused() {
+    fn menu_label_follows_window_visibility() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let online = Arc::new(AtomicBool::new(true));
         let mut tray = MochyTray {
             snapshot: TraySnapshot {
                 window_visible: true,
-                window_focused: false,
                 hide_icon: true,
                 ..Default::default()
             },

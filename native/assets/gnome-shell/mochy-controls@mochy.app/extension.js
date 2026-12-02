@@ -75,7 +75,6 @@ class MochyPanelPill extends PanelMenu.Button {
         this._destroyed = false;
         this._mprisOwner = null;
         this._sniDest = null;
-        this._sniSignalIds = [];
         this._menuSignalIds = [];
         this._mprisPropsSub = 0;
         this._dbusSub = 0;
@@ -337,11 +336,8 @@ class MochyPanelPill extends PanelMenu.Button {
 
     _setSniDest(dest) {
         const bus = Gio.DBus.session;
-        for (const sid of this._sniSignalIds)
-            bus.signal_unsubscribe(sid);
         for (const mid of this._menuSignalIds)
             bus.signal_unsubscribe(mid);
-        this._sniSignalIds = [];
         this._menuSignalIds = [];
         this._sniDest = dest;
         if (!dest) {
@@ -415,7 +411,7 @@ class MochyPanelPill extends PanelMenu.Button {
                 MENU_PATH,
                 MENU_IFACE,
                 'GetLayout',
-                GLib.Variant.new('(iias)', [0, -1, ['label', 'enabled', 'type']]),
+                GLib.Variant.new('(iias)', [0, -1, ['label', 'enabled']]),
                 '(u(ia{sv}av))'
             );
             const [_rev, root] = res.deepUnpack();
@@ -715,14 +711,11 @@ class MochyPanelPill extends PanelMenu.Button {
             bus.signal_unsubscribe(this._watcherSub);
         if (this._mprisPropsSub)
             bus.signal_unsubscribe(this._mprisPropsSub);
-        for (const sid of this._sniSignalIds)
-            bus.signal_unsubscribe(sid);
         for (const mid of this._menuSignalIds)
             bus.signal_unsubscribe(mid);
         this._dbusSub = 0;
         this._watcherSub = 0;
         this._mprisPropsSub = 0;
-        this._sniSignalIds = [];
         this._menuSignalIds = [];
         super.destroy();
     }

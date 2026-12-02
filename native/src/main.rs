@@ -103,7 +103,6 @@ struct Running {
     last_scale: f64,
     last_maximized: bool,
     preferred_format: wgpu::TextureFormat,
-    focused: bool,
     occluded: bool,
     // wayland pauses frame callbacks when minimized without Occluded events, so stalled redraws switch to background ticks
     redraw_pending_since: Option<Instant>,
@@ -162,10 +161,9 @@ impl ApplicationHandler for App {
                 let size = window.inner_size();
                 r.resize(size.width, size.height);
             }
-            WindowEvent::Focused(focused) => {
-                r.focused = focused;
+            WindowEvent::Focused(true) => {
                 #[cfg(target_os = "linux")]
-                r.shell.set_tray_window_state(true, focused);
+                r.shell.set_tray_window_visible(true);
             }
             WindowEvent::Occluded(hidden) => {
                 r.occluded = hidden;
@@ -430,7 +428,6 @@ impl Running {
             last_scale,
             last_maximized: false,
             preferred_format,
-            focused: true,
             occluded: false,
             redraw_pending_since: None,
             frame_stalled: false,
@@ -588,7 +585,6 @@ impl Running {
         self.edge = None;
         self.chrome_pressed = None;
         self.modifiers = ModifiersState::empty();
-        self.focused = false;
         self.redraw_pending_since = None;
         self.frame_stalled = false;
         self.dirty = false;
@@ -604,7 +600,7 @@ impl Running {
         }
         self.shell.set_hidden(true);
         #[cfg(target_os = "linux")]
-        self.shell.set_tray_window_state(false, false);
+        self.shell.set_tray_window_visible(false);
     }
 
     fn show_window(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
@@ -624,7 +620,7 @@ impl Running {
                 self.frame_stalled = false;
                 self.shell.set_hidden(false);
                 #[cfg(target_os = "linux")]
-                self.shell.set_tray_window_state(true, self.focused);
+                self.shell.set_tray_window_visible(true);
                 self.dirty = true;
                 self.queue_redraw(Instant::now());
                 return;
@@ -644,13 +640,12 @@ impl Running {
         };
         self.view = Some(view);
         self.last_frame = Instant::now();
-        self.focused = true;
         self.occluded = false;
         self.frame_stalled = false;
         self.redraw_pending_since = None;
         self.shell.set_hidden(false);
         #[cfg(target_os = "linux")]
-        self.shell.set_tray_window_state(true, true);
+        self.shell.set_tray_window_visible(true);
         self.dirty = true;
         self.queue_redraw(Instant::now());
     }

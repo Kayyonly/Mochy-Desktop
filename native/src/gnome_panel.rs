@@ -154,13 +154,13 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| e.to_string())
 }
 
-pub fn ensure_extension_installed() -> Result<PathBuf, String> {
+fn ensure_extension_installed() -> Result<PathBuf, String> {
     let dir = extension_dir()?;
     install_extension_at(&dir)?;
     Ok(dir)
 }
 
-pub fn install_extension_at(dir: &Path) -> Result<(), String> {
+fn install_extension_at(dir: &Path) -> Result<(), String> {
     for &(rel, content) in EXTENSION_FILES {
         write_if_changed(&dir.join(rel), content)?;
     }
@@ -242,7 +242,7 @@ fn update_gsettings_extension_list(key: &str, uuid: &str, present: bool) {
     }
 }
 
-pub fn parse_gsettings_strv(raw: &str) -> Vec<String> {
+fn parse_gsettings_strv(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed == "@as []" || trimmed == "[]" {
         return Vec::new();
@@ -278,7 +278,7 @@ pub fn parse_gsettings_strv(raw: &str) -> Vec<String> {
     out
 }
 
-pub fn format_gsettings_strv(items: &[String]) -> String {
+fn format_gsettings_strv(items: &[String]) -> String {
     if items.is_empty() {
         return "@as []".to_string();
     }
