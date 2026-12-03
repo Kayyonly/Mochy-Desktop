@@ -23,14 +23,16 @@ PLATFORM="$SDK/platforms/android-34/android.jar"
 API=26
 TARGET=aarch64-linux-android
 
-VERSION="$(grep -m1 '^version' native/Cargo.toml | cut -d'"' -f2)"
-IFS=. read -r MAJOR MINOR PATCH <<<"$VERSION"
+# the release workflow passes the tag's version, otherwise it's the one in native/Cargo.toml
+VERSION="${MOCHY_VERSION:-$(grep -m1 '^version' native/Cargo.toml | cut -d'"' -f2)}"
+IFS=. read -r MAJOR MINOR PATCH <<<"${VERSION%%-*}"
 VERSION_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
 
-# a key of its own, kept outside the repo; fine for trying it out, a store release would want a proper one
-KEYSTORE="$HOME/.android/mochy-native.keystore"
-KEY_PASS="mochy-native"
+# a key of its own kept outside the repo, and the release workflow hands over the same one so each apk installs over the last
+KEYSTORE="${MOCHY_ANDROID_KEYSTORE:-$HOME/.android/mochy-native.keystore}"
+KEY_PASS="${MOCHY_ANDROID_KEY_PASS:-mochy-native}"
 if [ ! -f "$KEYSTORE" ]; then
+  mkdir -p "$(dirname "$KEYSTORE")"
   keytool -genkeypair -keystore "$KEYSTORE" -alias mochy-native -keyalg RSA -keysize 2048 -validity 10000 \
     -storepass "$KEY_PASS" -keypass "$KEY_PASS" -dname "CN=Mochy Native" >/dev/null
 fi
@@ -56,7 +58,13 @@ LIB="native/target/$TARGET/$PROFILE_DIR/libmochy_native.so"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/res/mipmap-xxxhdpi" "$STAGE/lib/arm64-v8a"
-sips -z 192 192 native/assets/app-icons/icon.png --out "$STAGE/res/mipmap-xxxhdpi/ic_launcher.png" >/dev/null
+# sips on a mac, and imagemagick on the linux machine the release workflow builds on
+ICON="$STAGE/res/mipmap-xxxhdpi/ic_launcher.png"
+if command -v sips >/dev/null; then
+  sips -z 192 192 native/assets/app-icons/icon.png --out "$ICON" >/dev/null
+else
+  convert native/assets/app-icons/icon.png -resize 192x192 "$ICON"
+fi
 "$TOOLS/llvm-strip" --strip-unneeded -o "$STAGE/lib/arm64-v8a/libmochy_native.so" "$LIB"
 
 echo "Packaging the apk..."

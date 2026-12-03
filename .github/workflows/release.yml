@@ -1,4 +1,4 @@
-# builds release packages for windows, macos, and linux and attaches them to a tag release
+# builds release packages for windows, macos, linux and android and attaches them to a tag release
 
 name: Release
 
@@ -337,8 +337,80 @@ jobs:
           test -f /usr/share/pixmaps/mochy.png
           if ldd /usr/bin/mochy 2>&1 | grep 'not found'; then exit 1; fi
 
+  # the same app as an arm64 apk named Mochy Native, which installs beside the kotlin Mochy Music instead of over it
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: aarch64-linux-android
+
+      - name: Resolve release version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            raw="$REF_NAME"
+          elif [ -n "$INPUT_VERSION" ]; then
+            raw="$INPUT_VERSION"
+          else
+            raw="0.1.0-dev"
+          fi
+          echo "MOCHY_VERSION=${raw#v}" >> "$GITHUB_ENV"
+
+      # the runner's sdk already has the ndk and build tools, the script links against android 34 and shrinks the icon with imagemagick
+      - name: Install the Android platform and ImageMagick
+        shell: bash
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-34" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick
+
+      # the signing key comes from a secret so every apk installs over the one before, without it the build signs with a throwaway key
+      - name: Restore the signing key
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/mochy-native.keystore"
+            echo "MOCHY_ANDROID_KEYSTORE=$RUNNER_TEMP/mochy-native.keystore" >> "$GITHUB_ENV"
+          else
+            echo "::warning::There's no ANDROID_KEYSTORE_BASE64 secret, so this APK is signed with a throwaway key and won't install over an earlier one."
+          fi
+
+      - name: Build the APK
+        shell: bash
+        env:
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+        run: bash scripts/build-android.sh --release
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/Mochy-Native-*-arm64.apk
+          if-no-files-found: error
+
   release:
-    needs: [windows, macos, linux-x64, linux-packages-check]
+    needs: [windows, macos, linux-x64, linux-packages-check, android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
