@@ -4,7 +4,7 @@
 
   <h1>Mochy Desktop</h1>
 
-  <sub>What is Mochy Desktop? its Mochy Music but on ur computer! a sleek modern music player for mac, windows and linux, drawn straight on the gpu, open source and doesn’t collect ur data >_< !! oh and, still in alpha! so please expect some bug :)</sub>
+  <sub>wallahi its still on alpha</sub>
   <br/><br/>
 
 <p align="center">
@@ -30,36 +30,17 @@
 </div>
 
 
-# Mochy Desktop, a free and open source music player for your computer
-
-Mochy Desktop is the computer version of [Mochy Music](https://github.com/realidkroo/mochy-music). It plays from YouTube Music and from modules, shows word by word lyrics, has an audio lab, pairs with your phone, and is written in Rust and drawn straight on the GPU, so it stays light and smooth. No account needed, no ads, no tracking.
-
 > [!WARNING]
 > Mochy Desktop is still in alpha, expect some bugs! Reporting them helps a lot.
 
 ---
 
-## Features
 
-| Area | What you get |
-|---|---|
-| **Player** | A full screen player with the cover melting into a moving colour wash, Apple Music animated covers, gapless playback or crossfade, and a queue with shuffle, repeat and endless autoplay. |
-| **Lyrics** | Word by word, asked from many sources and the best one kept. Backing vocals, duets, a glow on held notes, click a line to jump to it. Japanese, Chinese, Korean and Cyrillic lyrics get readings under them. |
-| **Audio lab** | An equalizer with AutoEq headphone profiles, and loudness evening so every song plays at a similar volume. |
-| **Library** | Likes, playlists, your local music folders, listening stats and a card for this month. Import a Mochy backup to bring everything over. |
-| **Mochy Link** | Pair with Mochy on your phone over wi-fi. Your libraries stay in sync, you can control one from the other, and each can play the other's song files (flac too). |
-| **Profiles** | Everyone on the computer gets their own library and settings, with an optional passcode. |
-| **Modules** | Add songs, lyrics and song info from the same web modules the phone uses. |
-| **Integrations** | Discord status, Last.fm and ListenBrainz scrobbling. |
-| **Privacy** | No account system, no server of ours, no analytics. Read the code, it's all here. |
-
----
-
-## Hhhh-how to install? :3
+## Hhhh-how t..tt.to installl????
 
 1. Open the [latest release](https://github.com/ryukeicii/Mochy-Desktop/releases/latest).
 2. Download the file for your computer from the table below.
-3. Open it and you're in. Mochy checks for new versions by itself and updates in place.
+3. Open it and you're in. Mochy checks for new versions by itself and updates in place
 
 | Your computer | Download |
 |---|---|
@@ -76,7 +57,7 @@ Mochy Desktop is the computer version of [Mochy Music](https://github.com/realid
 On a Mac, open the `.dmg` and drag Mochy into Applications. On Linux, install the `.deb`, `.rpm`, or `.pkg.tar.zst` with your package manager (or unpack the `.tar.gz` into `~/.local/bin`). The Linux packages don't update themselves, so grab the new one the same way when there's an update.
 
 > [!TIP]
-> Only download Mochy from the releases page of this repo. A random link somewhere else could be a modified app, and then your logins would not be safe, pls avoid those.
+> Only download Mochy from the releases page of this repo. A random link somewhere else could be a modified app, 
 
 ### Animated covers need ffmpeg
 
@@ -87,20 +68,6 @@ Animated album covers are decoded by `ffmpeg`. Without it, covers stay still and
 | macOS | `brew install ffmpeg` |
 | Windows | `winget install ffmpeg` |
 | Linux | Your distro's `ffmpeg` package, like `sudo apt install ffmpeg` |
-
----
-
-## Where the code lives
-
-| Path | What is in it |
-|---|---|
-| `native` | The app itself. Opens the window, draws everything on the GPU with wgpu, and plays the audio. |
-| `native/src/gfx` | The drawing engine. Layers, glass, blur, glow and Android style AGSL shaders. |
-| `native/src/ui` | The UI toolkit. Flexbox layout, input, scrolling, animation and icons. |
-| `native/src/shell`, `native/src/pages` | What you see. The player, lyrics, settings, home, search, library, album and artist pages. |
-| `native/src/audio` | Playback. Decoding, the equalizer, gapless and crossfade, and the sound output. |
-| `core` | Everything that isn't drawing. YouTube Music, lyrics, the library, Mochy Link, local files, modules, profiles, updates, Discord and scrobbling. |
-| `scripts` | Build and packaging scripts for Linux, macOS and releases. |
 
 ---
 
@@ -235,9 +202,8 @@ Use `cargo run` (a dev build) while you're playing around, it compiles much much
 Want to send a fix? The short version:
 
 1. Fork, make a short branch, keep one fix or feature per pull request.
-2. Match the code around you. Comments are one short lowercase line that says why, not what.
-3. Don't trade a feature or animation for speed. Show before/after screenshots for UI changes.
-4. Test it on your system, then open the pull request.
+2. Match the code around you. make comment readable lol. says why, not what.
+3. Test it on your system, then open the pull request.
 
 > [!NOTE]
 > AI written code is fine, blind AI slop is not. Read it, run it and understand it before you send it.
