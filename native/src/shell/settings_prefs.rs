@@ -129,6 +129,10 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Data saver", keywords: "bandwidth low", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Background restriction", keywords: "background ram memory battery sleep light low power", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Hide explicit songs", keywords: "explicit filter home", cat: Category::Behavior, sub: None },
+    #[cfg(target_os = "linux")]
+    SearchEntry { title: "Keep playing in tray when closed", keywords: "tray close background minimize indicator", cat: Category::Behavior, sub: None },
+    #[cfg(target_os = "linux")]
+    SearchEntry { title: "Show playback buttons in top bar", keywords: "tray panel gnome top bar pill buttons controls", cat: Category::Behavior, sub: None },
     //some olaceholder for corner sadius
     SearchEntry { title: "not working but here is a ghost thing", keywords: "corner radius artwork", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Auto-advance Home hero", keywords: "hero carousel", cat: Category::Appearance, sub: None },
@@ -347,6 +351,16 @@ pub(crate) fn crossfade_secs(s: &AppSettings) -> f32 {
 // the canvas also moves behind the player as its background, not only in the cover's square
 pub(crate) fn canvas_background_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["nowPlaying", "canvasBackground"], true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn close_to_tray_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["behavior", "closeToTray"], true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn top_bar_controls_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["behavior", "topBarControls"], false)
 }
 
 pub(crate) fn auto_update_check(s: &AppSettings) -> bool {

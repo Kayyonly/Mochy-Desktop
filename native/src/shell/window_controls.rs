@@ -24,9 +24,13 @@ pub enum WindowRequest {
     ToggleFullscreen,
     ExitFullscreen,
     Close,
-    // mpris asked to bring the window forward
+    // the tray icon shows or hides the window, and quits even when closing only hides to the tray
     #[cfg(target_os = "linux")]
-    Raise,
+    Show,
+    #[cfg(target_os = "linux")]
+    Hide,
+    #[cfg(target_os = "linux")]
+    Quit,
 }
 
 // where the pill ends at the top, so the queue pane's header can sit just below it

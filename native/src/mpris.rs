@@ -1,3 +1,5 @@
+// the linux media controls over d-bus, so the desktop's media widget, media keys and other apps can see and steer playback
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -6,7 +8,7 @@ use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
-use zbus::{ObjectPath, OwnedVariant, Str, Variant};
+use zbus::zvariant::{ObjectPath, OwnedValue, Str, Value};
 
 const MPRIS_BUS_NAME: &str = "org.mpris.MediaPlayer2.mochy";
 const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
@@ -389,7 +391,7 @@ impl PlayerInterface {
     }
 
     #[zbus(property)]
-    async fn metadata(&self) -> HashMap<String, OwnedVariant> {
+    async fn metadata(&self) -> HashMap<String, OwnedValue> {
         self.snapshot
             .track
             .as_ref()
@@ -565,39 +567,39 @@ async fn emit_changes(
     }
 }
 
-pub fn build_metadata(track: &MprisTrack) -> HashMap<String, OwnedVariant> {
+pub fn build_metadata(track: &MprisTrack) -> HashMap<String, OwnedValue> {
     let mut map = HashMap::new();
     let path_str = track_object_path(&track.id);
     if let Ok(path) = ObjectPath::try_from(path_str) {
-        map.insert("mpris:trackid".to_string(), OwnedVariant::from(path));
+        map.insert("mpris:trackid".to_string(), OwnedValue::from(path));
     }
     if let Some(len) = track.duration_secs.filter(|d| d.is_finite() && *d > 0.0) {
         map.insert(
             "mpris:length".to_string(),
-            OwnedVariant::from(secs_to_micros(len)),
+            OwnedValue::from(secs_to_micros(len)),
         );
     }
     if let Some(art_url) = format_art_url(&track.art_url) {
         map.insert(
             "mpris:artUrl".to_string(),
-            OwnedVariant::from(Str::from(art_url)),
+            OwnedValue::from(Str::from(art_url)),
         );
     }
     if !track.title.is_empty() {
         map.insert(
             "xesam:title".to_string(),
-            OwnedVariant::from(Str::from(track.title.clone())),
+            OwnedValue::from(Str::from(track.title.clone())),
         );
     }
     if !track.artists.is_empty() {
-        if let Ok(artists) = OwnedVariant::try_from(Variant::new(track.artists.clone())) {
+        if let Ok(artists) = OwnedValue::try_from(Value::new(track.artists.clone())) {
             map.insert("xesam:artist".to_string(), artists);
         }
     }
     if !track.album.is_empty() {
         map.insert(
             "xesam:album".to_string(),
-            OwnedVariant::from(Str::from(track.album.clone())),
+            OwnedValue::from(Str::from(track.album.clone())),
         );
     }
     map

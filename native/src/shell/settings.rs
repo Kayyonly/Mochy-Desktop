@@ -152,7 +152,13 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let right = build_right_pane(shell, ui, &mut dirty_settings, &mut reset_defaults);
 
     if reset_defaults {
+        #[cfg(target_os = "linux")]
+        let was_top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
         shell.settings = AppSettings::default();
+        #[cfg(target_os = "linux")]
+        if was_top_bar {
+            shell.set_top_bar_controls(false);
+        }
         dirty_settings = true;
         shell.toast("All settings reset to default.".into());
     }
@@ -356,9 +362,40 @@ pub(super) fn toggle_row<'a>(
     title: &'static str,
     on: bool,
 ) -> (El<'a>, bool) {
+    toggle_row_inner(ui, me, icon_name, title, None, on)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn toggle_row_note<'a>(
+    ui: &mut Ui,
+    me: Id,
+    icon_name: Option<&'static str>,
+    title: &'static str,
+    note: (&'static str, Color),
+    on: bool,
+) -> (El<'a>, bool) {
+    toggle_row_inner(ui, me, icon_name, title, Some(note), on)
+}
+
+fn toggle_row_inner<'a>(
+    ui: &mut Ui,
+    me: Id,
+    icon_name: Option<&'static str>,
+    title: &'static str,
+    note: Option<(&'static str, Color)>,
+    on: bool,
+) -> (El<'a>, bool) {
     let flipped = ui.clicked(me);
     let h = hover(ui, me);
-    let copy = col().grow(1.0).min_w(0.0).child(text(title, bold(14.0, TEXT)));
+    let copy = match note {
+        Some((msg, color)) => col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(title, bold(14.0, TEXT)))
+            .child(text(msg, font(11.5, color).lines(2))),
+        None => col().grow(1.0).min_w(0.0).child(text(title, bold(14.0, TEXT))),
+    };
     let mut r = row()
         .id(me)
         .w_full()
@@ -913,10 +950,45 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         *dirty = true;
     }
 
+    let group = card_group().child(r_data).child(row_divider()).child(r_bg).child(row_divider()).child(r_exp);
+    #[cfg(target_os = "linux")]
+    let group = tray_rows(shell, ui, dirty, group);
+
     col()
         .w_full()
         .child(page_title("App behaviour"))
-        .child(card_group().child(r_data).child(row_divider()).child(r_bg).child(row_divider()).child(r_exp))
+        .child(group)
+}
+
+// keep playing in the tray, and the gnome top bar buttons when gnome is the desktop
+#[cfg(target_os = "linux")]
+fn tray_rows<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, group: El<'a>) -> El<'a> {
+    let close_to_tray = crate::shell::settings_prefs::close_to_tray_enabled(&shell.settings);
+    let (r_tray, f_tray) = toggle_row(ui, id("bh-tray"), Some("winMin"), "Keep playing in tray when closed", close_to_tray);
+    if f_tray {
+        set_pref(&mut shell.settings, &["behavior", "closeToTray"], json!(!close_to_tray));
+        *dirty = true;
+    }
+    let group = group.child(row_divider()).child(r_tray);
+    if !crate::gnome_panel::is_gnome_session() {
+        return group;
+    }
+    let top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
+    let note = if top_bar && shell.top_bar_extension_active() {
+        ("Active in your GNOME top bar", GREEN)
+    } else if top_bar {
+        ("Installed. Log out and back in once so GNOME can load it.", Color::hex(0xfbbf24))
+    } else {
+        ("Shows Mochy, Previous, Play/Pause and Next in the top bar", TEXT_SECONDARY)
+    };
+    let (r_bar, f_bar) = toggle_row_note(ui, id("bh-topbar"), Some("play"), "Show playback buttons in top bar (GNOME)", note, top_bar);
+    if f_bar {
+        let next = !top_bar;
+        set_pref(&mut shell.settings, &["behavior", "topBarControls"], json!(next));
+        shell.set_top_bar_controls(next);
+        *dirty = true;
+    }
+    group.child(row_divider()).child(r_bar)
 }
 
 // customisation

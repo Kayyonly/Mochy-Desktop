@@ -371,6 +371,7 @@ impl Shell {
         self.play.want_now = None;
         self.play.want_next = None;
         self.play.queued_id = None;
+        #[cfg(target_os = "linux")]
         self.clear_mpris_seek_hold();
         self.push_player_mirror(true);
     }
@@ -439,6 +440,7 @@ impl Shell {
         let dur = self.player.duration();
         let target = if dur > 0.0 { to.clamp(0.0, dur) } else { to.max(0.0) };
         self.player.seek(target);
+        #[cfg(target_os = "linux")]
         self.note_mpris_seek(target);
     }
 
