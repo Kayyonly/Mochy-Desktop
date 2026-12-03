@@ -157,7 +157,7 @@ fn queue<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
     for (i, next) in upcoming {
         let me = id_at("queue-row", i);
         if ui.context_clicked(me) {
-            super::song_menu::open(shell, next.clone(), me, ui.input.pointer);
+            super::sheet::open_queued(shell, next.clone(), i, me, ui.input.pointer);
         }
         let h = hover(ui, me);
         let cover = shell.covers(scale).get(&next.thumbnail, 40.0, 40.0);

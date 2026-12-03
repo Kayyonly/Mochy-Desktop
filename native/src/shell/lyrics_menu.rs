@@ -1,16 +1,14 @@
 // the lyrics source picker in the song menu's style, automatic up top, then every source with how well its lyrics are timed for this song
 
+use super::sheet::{panel, place, scrim, TILE, TILE_LIT};
 use super::{LyricsState, Shell};
 use crate::backend::LyricsPick;
-use crate::gfx::{Color, Rect, Scene, TextSystem};
+use crate::gfx::{Color, Scene, TextSystem};
 use crate::theme::{bold, font, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
 use crate::ui::{col, div, icon, id, id_at, row, text, El, Id, Ui};
 use crate::widgets::{bounce, hover};
 use mochy_core::lyrics::models::LyricsProvider;
 
-const PANEL: Color = Color::hex(0x232323);
-const TILE: Color = Color::hex(0x333333);
-const TILE_LIT: Color = Color::hex(0x414141);
 const WIDTH: f32 = 300.0;
 const ROW_H: f32 = 42.0;
 
@@ -75,9 +73,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     if let Some(a) = shell.lyrics_menu {
         shell.lyrics_menu_shown = a;
     }
-    let full = Rect::new(0.0, 0.0, w, h);
-    scene.fill(full, 0.0, Color::BLACK.with_alpha(0.3 * open));
-    ui.render(scene, text_system, div().id(id("lm-scrim")).w_full().h_full(), full);
+    scrim(ui, scene, text_system, id("lm-scrim"), open, w, h);
 
     let order = shell.settings.ordered_enabled_providers();
     let found: Vec<(LyricsProvider, i32)> = shell.lyrics_found.as_ref().filter(|(sid, _)| shell.current.as_ref().is_some_and(|c| c.id == *sid)).map(|(_, f)| f.clone()).unwrap_or_default();
@@ -90,11 +86,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
     let list_h = (order.len() as f32 * ROW_H).min((h * 0.5).max(180.0));
     let ph = 12.0 * 2.0 + 52.0 + 8.0 + 58.0 + 8.0 + list_h + 8.0 + ROW_H;
-    let anchor = ui.rect(shell.lyrics_menu_shown).unwrap_or(Rect::new(w - 64.0, h - 160.0, 36.0, 36.0));
-    let below = anchor.bottom() + 8.0 + ph <= h - 16.0;
-    let y = if below { anchor.bottom() + 8.0 } else { (anchor.y - 10.0 - ph).max(16.0) };
-    let rect = Rect::new((anchor.right() - WIDTH).clamp(16.0, (w - WIDTH - 16.0).max(16.0)), y, WIDTH, ph);
-    let rise = if below { -1.0 } else { 1.0 };
+    let (rect, rise) = place(ui, shell.lyrics_menu_shown, None, w, h, WIDTH, ph);
 
     let header = row()
         .h(52.0)
@@ -163,19 +155,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .child(text("Source order", font(13.5, TEXT)).grow(1.0))
         .child(icon("chevron", 13.0, TEXT_SECONDARY));
 
-    let panel = col()
-        .id(id("lm-panel"))
-        .w_full()
-        .h_full()
-        .p(12.0)
-        .gap(8.0)
-        .radius(24.0)
-        .bg(PANEL)
-        .stroke(0.75, Color::WHITE.with_alpha(0.06))
-        .shadow(16.0, 40.0, Color::BLACK.with_alpha(0.45))
-        .opacity(open)
-        .scale(0.94 + 0.06 * open)
-        .offset(WIDTH * 0.03 * (1.0 - open), rise * ph * 0.04 * (1.0 - open))
+    let panel = panel(id("lm-panel"), open, rise, WIDTH, ph, 12.0)
         .child(header)
         .child(auto)
         .child(list)

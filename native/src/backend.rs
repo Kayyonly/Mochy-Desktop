@@ -78,6 +78,8 @@ pub struct StorageStats {
 
 pub enum Reply {
     Home(Result<HomePage, String>),
+    // a picture picked for the playlist sheet's cover
+    PickedPicture(PathBuf),
     Collection { id: CollectionId, result: Result<Collection, String> },
     Image { key: String, pixels: Option<Pixels> },
     // the lyrics found, and every source that answered, for the source picker
@@ -162,10 +164,22 @@ pub enum IntegrationNews {
 
 // changes to the playlists made on this computer
 pub enum PlaylistEdit {
-    Add { song: SongItem, playlist_id: String, name: String },
-    Create { name: String, song: Option<SongItem> },
+    // songs into one of yours, one from a song's sheet or a whole album or playlist
+    AddAll { songs: Vec<SongItem>, playlist_id: String, name: String },
+    Remove { song_id: String, playlist_id: String },
+    // a new playlist of yours, with its cover and the songs it was made for already in it
+    Create { id: String, name: String, description: Option<String>, cover: Option<CoverPick>, songs: Vec<SongItem> },
+    // a new name and description, and a new cover when one was picked
+    Edit { id: String, name: String, description: Option<String>, cover: Option<CoverPick> },
     Delete(String),
     TogglePin(String),
+}
+
+// a playlist cover chosen in its sheet, one of the drawn styles by its key, or a picture on disk still to be cropped
+#[derive(Clone, Debug)]
+pub enum CoverPick {
+    Style(String),
+    Picture(PathBuf),
 }
 
 // which lyrics to fetch, the usual (a remembered pick or the best source), a fresh automatic search, or one source in particular
@@ -209,6 +223,7 @@ enum Request {
     Library,
     SetPlaylistCover { playlist_id: String, cover: Option<String> },
     PickPlaylistCover { playlist_id: String },
+    PickPicture,
     ToggleLike(SongItem),
     Playlist(PlaylistEdit),
     RecordPlay(SongItem),
@@ -483,22 +498,42 @@ impl Backend {
                                     }
                                     None
                                 }
+                                Request::PickPicture => {
+                                    let picked = crate::system::pick_file("Choose a playlist cover", "Pictures", &["png", "jpg", "jpeg", "webp"]).await;
+                                    picked.map(Reply::PickedPicture)
+                                }
                                 Request::PickPlaylistCover { playlist_id } => {
                                     pick_and_save_cover(&library, &playlist_id, &lib_outgoing, &wake).await;
                                     None
                                 }
                                 Request::Playlist(edit) => {
                                     let note = match edit {
-                                        PlaylistEdit::Add { song, playlist_id, name } => {
-                                            library.add_to_playlist(song, &playlist_id).await;
-                                            Some(format!("Added to {name}."))
+                                        PlaylistEdit::AddAll { songs, playlist_id, name } => {
+                                            let count = songs.len();
+                                            library.add_all_to_playlist(songs, &playlist_id).await;
+                                            Some(if count == 1 { format!("Added to {name}.") } else { format!("Added {count} songs to {name}.") })
                                         }
-                                        PlaylistEdit::Create { name, song } => {
-                                            let made = library.create_playlist(name.clone()).await;
-                                            if let Some(song) = song {
-                                                library.add_to_playlist(song, &made.id).await;
+                                        PlaylistEdit::Remove { song_id, playlist_id } => {
+                                            library.remove_from_playlist(&song_id, &playlist_id).await;
+                                            Some("Taken out of the playlist.".to_string())
+                                        }
+                                        PlaylistEdit::Edit { id, name, description, cover } => {
+                                            library.edit_playlist(&id, name, description).await;
+                                            match cover {
+                                                Some(pick) => apply_cover(&library, &id, pick).await,
+                                                None => None,
                                             }
-                                            Some(format!("Made \u{201c}{name}\u{201d}."))
+                                        }
+                                        PlaylistEdit::Create { id, name, description, cover, songs } => {
+                                            library.create_playlist(id.clone(), name.clone(), description, None).await;
+                                            if !songs.is_empty() {
+                                                library.add_all_to_playlist(songs, &id).await;
+                                            }
+                                            let trouble = match cover {
+                                                Some(pick) => apply_cover(&library, &id, pick).await,
+                                                None => None,
+                                            };
+                                            trouble.or_else(|| Some(format!("Made \u{201c}{name}\u{201d}.")))
                                         }
                                         PlaylistEdit::Delete(id) => {
                                             library.delete_playlist(&id).await;
@@ -949,6 +984,11 @@ impl Backend {
         let _ = self.requests.send(Request::SetPlaylistCover { playlist_id, cover });
     }
 
+    // a picture for a playlist that doesn't exist yet, cropped once the playlist is made
+    pub fn pick_picture(&self) {
+        let _ = self.requests.send(Request::PickPicture);
+    }
+
     pub fn pick_playlist_cover(&self, playlist_id: String) {
         let _ = self.requests.send(Request::PickPlaylistCover { playlist_id });
     }
@@ -1194,10 +1234,16 @@ async fn load_collection(innertube: &InnerTube, library: &Library, id: &Collecti
                 let subtitle = song_count_label(snap.liked_songs.len());
                 return Ok(Collection { title: "Liked songs".into(), subtitle, cover, songs: snap.liked_songs });
             }
-            if let Some((title, cover_choice, songs)) = library.playlist_songs(playlist_id).await {
+            if let Some((title, cover_choice, description, songs)) = library.playlist_songs(playlist_id).await {
                 let picked = cover_choice.filter(|c| local_image_path(c).is_some());
                 let cover = picked.or_else(|| songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty()));
-                return Ok(Collection { title, subtitle: song_count_label(songs.len()), cover, songs });
+                // what it's about leads, the way the phone puts the description under the title
+                let count = song_count_label(songs.len());
+                let subtitle = match description {
+                    Some(about) => format!("{about} \u{b7} {count}"),
+                    None => count,
+                };
+                return Ok(Collection { title, subtitle, cover, songs });
             }
             let page = innertube.playlist(playlist_id).await.map_err(sorry)?;
             let subtitle = page.playlist.author.clone().or(page.playlist.song_count_text.clone()).unwrap_or_else(|| "Playlist".into());
@@ -1242,6 +1288,23 @@ async fn pick_and_save_cover(library: &Library, playlist_id: &str, out: &mpsc::S
             }
         }
     }
+}
+
+// sets a chosen cover, cropping and saving a picked picture first, and hands back what to tell the listener if the picture didn't work
+async fn apply_cover(library: &Library, playlist_id: &str, pick: CoverPick) -> Option<String> {
+    let cover = match pick {
+        CoverPick::Style(key) => key,
+        CoverPick::Picture(source) => {
+            let (covers_dir, pid) = (library.covers_dir(), playlist_id.to_string());
+            let saved = tokio::task::spawn_blocking(move || save_picked_cover(&covers_dir, &pid, &source)).await;
+            match saved.unwrap_or_else(|_| Err("Couldn't save that picture. Try again.".into())) {
+                Ok(path) => path,
+                Err(message) => return Some(message),
+            }
+        }
+    };
+    library.set_playlist_cover(playlist_id, Some(cover)).await;
+    None
 }
 
 // center-crops a picked image to a 720px square jpeg under playlist_covers, matching the phone's export size

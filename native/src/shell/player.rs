@@ -183,7 +183,7 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         || ui.input.down
         || !shell.playing()
         || shell.queue_open
-        || shell.song_menu
+        || shell.sheet.is_open()
         || shell.settings_ui.open
         || shell.full_progress.is_some();
     if keep_shown || shell.fp_controls_at <= 0.0 {
@@ -457,6 +457,10 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
         .child(next)
         .child(rep_btn);
 
+    let info_id = id("fp-song-info");
+    let info_lit = if song.is_some() { hover(ui, info_id) } else { 0.0 };
+    let info_press = if song.is_some() { bounce(ui, info_id, 1.0, 0.985) } else { 1.0 };
+
     col()
         .w_full()
         .h_full()
@@ -468,9 +472,15 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
                 .offset(0.0, idle_settle)
                 .child(
                     row()
+                        .id(info_id)
                         .align_end()
                         .gap(10.0)
                         .min_w(0.0)
+                        .pad(4.0, 8.0, 4.0, 8.0)
+                        .margin(-4.0, -8.0, -4.0, -8.0)
+                        .radius(12.0)
+                        .bg(Color::WHITE.with_alpha(0.09 * info_lit))
+                        .scale(info_press)
                         .child(text(title, bold(title_size, TEXT).tracking(-0.045).lines(1)).min_w(0.0))
                         .child(text(from, font(14.0, Color::WHITE.with_alpha(0.65)).lines(1)).min_w(0.0).margin(0.0, 0.0, title_size * 0.14, 0.0)),
                 )
@@ -529,7 +539,7 @@ fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui) -> El<'a> {
         .align_end()
         .gap(10.0)
         .child(disc(ui, source, "lyrics", shell.lyrics_menu.is_some()))
-        .child(disc(ui, more, "more", shell.song_menu))
+        .child(disc(ui, more, "more", shell.sheet.is_open()))
         .child(row().gap(10.0).align_center().child(text("Queue", bold(15.0, Color::WHITE.with_alpha(0.7)))).child(disc(ui, queue, "queue", shell.queue_open)))
 }
 

@@ -157,9 +157,12 @@ details.
   glare guard, up to 26% more there and up to 30% under the title. `images.rs` measures glare the
   way `AmbientColors.kt` does: the share of the bottom 40% that's near white.
 - **Queue** (`shell/queue.rs`): takes the lyrics' place, crossfading.
-- **Song menu** (`shell/song_menu.rs`): `•••` opens the phone's `YouTubeSongMenu` as a popover.
-  Download, Add to a playlist and View artist say they're coming, because the desktop app has no
-  downloads, library writes or artist pages yet.
+- **Song menu & player sheets** (`shell/sheet.rs`): every player menu and sheet (`•••`, tapping the
+  song title/artist, song details, about song, stream info, sleep timer, add to playlist, and right
+  click menus) shares one anchored popover panel (`sheet::panel`, `#232323` card with grouped
+  `#333333` tiles, no mobile grabber). It rises directly on top of (or under) the button or text
+  that opened it (`sheet::place`), and sub-pages swap in place inside the same panel with a back
+  arrow instead of creating a new sheet.
 - **Album and playlist page** (`pages/collection.rs`): the cover on the left dissolves into
   `CoverThemeColor`, the dominant colour of the cover's foot, pushed dark. On the right is a
   desktop list: 40 px covers, and artist and time columns that line up with the header. It has the

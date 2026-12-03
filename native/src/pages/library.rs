@@ -7,9 +7,9 @@ use crate::backend::{Backend, CollectionId, PlaylistEdit, LOCAL_LIKED_ID};
 use crate::gfx::Color;
 use crate::theme::{bold, font, ACCENT, HOVER, SURFACE, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
 use crate::ui::{col, div, icon, id, id_at, row, sub, text, Curve, El, Ui};
-use crate::widgets::{bounce, hover, text_field, TextFieldOpts};
+use crate::widgets::{bounce, hover};
 use mochy_core::library::{LibrarySnapshot, PlaylistSummary};
-use mochy_core::youtube::models::SongItem;
+use mochy_core::youtube::models::{PlaylistItem, SongItem, YTItem};
 
 // playlist tile measurements, slightly roomier than home shelves for a dedicated library grid
 const TILE_W: f32 = 176.0;
@@ -52,8 +52,10 @@ pub enum LibraryAction {
     PickPicture { playlist_id: String },
     Filter(usize),
     Play(Vec<SongItem>, usize),
-    Menu(SongItem),
-    Create(String),
+    // a right click on a song or a playlist, for its sheet
+    Menu(YTItem),
+    // the new playlist tile, which opens the playlist sheet
+    NewPlaylist,
     TogglePin(String),
     Delete(String),
 }
@@ -68,8 +70,7 @@ pub struct LibraryPage {
     choices: Vec<Option<CoverChoice>>,
     picker: Option<String>,
     filter: usize,
-    // a new playlist's name while it's typed, and a delete waiting for its second press
-    new_name: String,
+    // a delete waiting for its second press
     delete_armed: Option<String>,
 }
 
@@ -131,11 +132,6 @@ impl LibraryPage {
                 self.filter = i.min(FILTERS.len() - 1);
                 None
             }
-            LibraryAction::Create(name) => {
-                self.new_name.clear();
-                backend.playlist(PlaylistEdit::Create { name, song: None });
-                None
-            }
             LibraryAction::TogglePin(id) => {
                 self.picker = None;
                 backend.playlist(PlaylistEdit::TogglePin(id));
@@ -152,7 +148,8 @@ impl LibraryPage {
                 None
             }
             // playing and the song menu are the shell's to do
-            LibraryAction::Play(..) | LibraryAction::Menu(_) => None,
+            // the shell answers these itself
+            LibraryAction::Play(..) | LibraryAction::Menu(_) | LibraryAction::NewPlaylist => None,
         }
     }
 
@@ -164,10 +161,8 @@ impl LibraryPage {
             }
         }
         // the new playlist field is the one thing here that types, so it goes before the page borrows the rest
-        let (name_field, _, submitted) = text_field(ui, id("lib-new-name"), &mut self.new_name, TextFieldOpts { placeholder: "New playlist", max_len: 60, height: 44.0, radius: 22.0, ..TextFieldOpts::default() });
-        let name = self.new_name.trim().to_string();
-        if (submitted || ui.clicked(id("lib-new-make"))) && !name.is_empty() {
-            action = LibraryAction::Create(name.clone());
+        if ui.clicked(id("lib-new")) {
+            action = LibraryAction::NewPlaylist;
         }
         let this: &'a Self = self;
         let mut page = col().scroll_y(id("library")).w_full().h_full().pad(96.0, frame.gutter, 120.0, frame.content_x);
@@ -201,7 +196,7 @@ impl LibraryPage {
             }
             1 => {
                 let mut tiles = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
-                tiles = tiles.child(liked_tile(ui, covers, snap, &mut action)).child(new_tile(ui, name_field, !name.is_empty()));
+                tiles = tiles.child(liked_tile(ui, covers, snap, &mut action)).child(new_tile(ui));
                 for (i, p) in snap.playlists.iter().enumerate() {
                     tiles = tiles.child(this.tile(ui, covers, p, i, &mut action));
                 }
@@ -356,7 +351,7 @@ fn song_list<'a>(ui: &mut Ui, covers: &mut Covers<'_>, songs: &'a [SongItem], ma
             *action = LibraryAction::Play(songs.to_vec(), i);
         }
         if ui.context_clicked(me) {
-            *action = LibraryAction::Menu(song.clone());
+            *action = LibraryAction::Menu(YTItem::Song(song.clone()));
         }
         let lit = hover(ui, me);
         let art = match covers.get(&song.thumbnail, 48.0, 48.0) {
@@ -380,31 +375,38 @@ fn song_list<'a>(ui: &mut Ui, covers: &mut Covers<'_>, songs: &'a [SongItem], ma
 }
 
 // the first tile of the playlists grid, a name to type and a button to make it
-fn new_tile<'a>(ui: &mut Ui, field: El<'a>, ready: bool) -> El<'a> {
-    let make = id("lib-new-make");
-    let lit = hover(ui, make);
+// a dashed tile with a plus that opens the sheet for making a playlist, like the phone's
+fn new_tile<'a>(ui: &mut Ui) -> El<'a> {
+    let me = id("lib-new");
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.0, 0.97);
     col()
+        .id(me)
         .w(TILE_W)
         .no_shrink()
         .p(TILE_PAD)
         .gap(10.0)
+        .radius(16.0)
+        .bg(Color::WHITE.with_alpha(0.06 * lit))
+        .scale(press)
         .child(
             col()
                 .size(ART_SIZE, ART_SIZE)
                 .radius(ART_RADIUS)
                 .center()
-                .gap(12.0)
-                .p(12.0)
-                .stroke(1.5, Color::WHITE.with_alpha(0.16))
-                .child(row().id(make).size(48.0, 48.0).radius(24.0).center().bg(if ready { Color::WHITE.with_alpha(0.9 + 0.1 * lit) } else { Color::WHITE.with_alpha(0.1 + 0.06 * lit) }).child(icon("plus", 18.0, if ready { Color::BLACK } else { TEXT })))
-                .child(field),
+                .stroke(1.5, Color::WHITE.with_alpha(0.16 + 0.1 * lit))
+                .child(row().size(48.0, 48.0).radius(24.0).center().bg(Color::WHITE.with_alpha(0.1 + 0.06 * lit)).child(icon("plus", 18.0, TEXT))),
         )
+        .child(text("New playlist", bold(13.5, TEXT).lines(1)))
 }
 
 fn liked_tile<'a>(ui: &mut Ui, covers: &mut Covers<'_>, snap: &'a LibrarySnapshot, action: &mut LibraryAction) -> El<'a> {
     let me = id("lib-liked");
     let h = hover(ui, me);
     let press = bounce(ui, me, 1.0, 0.97);
+    if ui.context_clicked(me) {
+        *action = LibraryAction::Menu(playlist_item(LOCAL_LIKED_ID, "Liked songs"));
+    }
     if ui.clicked(me) {
         let cover = snap.liked_songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty());
         *action = LibraryAction::Open(Opened {
@@ -434,6 +436,11 @@ fn liked_tile<'a>(ui: &mut Ui, covers: &mut Covers<'_>, snap: &'a LibrarySnapsho
         )
 }
 
+// a playlist of yours as an item, which is all its sheet needs to know
+fn playlist_item(id: &str, name: &str) -> YTItem {
+    YTItem::Playlist(PlaylistItem { id: id.to_string(), title: name.to_string(), author: None, song_count_text: None, thumbnail: None })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn playlist_tile<'a>(
     ui: &mut Ui,
@@ -453,6 +460,9 @@ fn playlist_tile<'a>(
     let more_h = hover(ui, more);
     let more_press = bounce(ui, more, 1.06, 0.9);
 
+    if ui.context_clicked(me) {
+        *action = LibraryAction::Menu(playlist_item(&playlist.id, &playlist.name));
+    }
     if ui.clicked(more) {
         *action = LibraryAction::OpenPicker(playlist.id.clone());
     } else if ui.clicked(me) {
@@ -509,6 +519,9 @@ fn playlist_tile<'a>(
 
 fn device_tile<'a>(ui: &mut Ui, covers: &mut Covers<'_>, playlist: &'a PlaylistSummary, index: usize, action: &mut LibraryAction) -> El<'a> {
     let me = id_at("lib-device-playlist", index);
+    if ui.context_clicked(me) {
+        *action = LibraryAction::Menu(playlist_item(&playlist.id, &playlist.name));
+    }
     let h = hover(ui, me);
     let press = bounce(ui, me, 1.0, 0.97);
     if ui.clicked(me) {

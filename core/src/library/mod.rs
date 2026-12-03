@@ -33,6 +33,9 @@ pub struct LocalPlaylist {
     // either a phone style key (gt, gb, bl, bd) or a picked file under playlist_covers
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    // what it's about, the phone's playlist description
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     // keeps fields written by newer builds when this build saves the file back
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
@@ -304,6 +307,8 @@ pub struct PlaylistSummary {
     // chosen style key or local cover path, when the listener picked one
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     // set for a playlist mirrored from a paired device
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
@@ -717,15 +722,17 @@ impl Library {
         self.save(&store).await;
     }
 
-    pub async fn create_playlist(&self, name: String) -> LocalPlaylist {
+    // the id is picked before the playlist exists, so a generated cover previewed while it's being made looks the same once it's saved
+    pub async fn create_playlist(&self, id: String, name: String, description: Option<String>, cover: Option<String>) -> LocalPlaylist {
         let mut store = self.data.write().await;
         let playlist = LocalPlaylist {
-            id: Uuid::new_v4().to_string(),
+            id,
             name,
             created_at: Self::now_ms(),
             song_ids: Vec::new(),
             is_pinned: true,
-            cover: None,
+            cover,
+            description,
             extra: HashMap::new(),
         };
         store.playlists.push(playlist.clone());
@@ -752,10 +759,11 @@ impl Library {
         true
     }
 
-    pub async fn rename_playlist(&self, id: &str, name: String) {
+    pub async fn edit_playlist(&self, id: &str, name: String, description: Option<String>) {
         let mut store = self.data.write().await;
         if let Some(p) = store.playlists.iter_mut().find(|p| p.id == id) {
             p.name = name;
+            p.description = description;
             self.save(&store).await;
         }
     }
@@ -779,12 +787,17 @@ impl Library {
         self.remove_managed_cover(old.as_deref());
     }
 
-    pub async fn add_to_playlist(&self, song: SongItem, playlist_id: &str) {
+    // songs into a playlist, a whole album or playlist at once, saved once instead of once per song, and songs already there are left where they are
+    pub async fn add_all_to_playlist(&self, songs: Vec<SongItem>, playlist_id: &str) {
         let mut store = self.data.write().await;
-        Self::upsert_song(&mut store, &song);
+        for song in &songs {
+            Self::upsert_song(&mut store, song);
+        }
         if let Some(p) = store.playlists.iter_mut().find(|p| p.id == playlist_id) {
-            if !p.song_ids.contains(&song.id) {
-                p.song_ids.push(song.id);
+            for song in songs {
+                if !p.song_ids.contains(&song.id) {
+                    p.song_ids.push(song.id);
+                }
             }
         }
         self.save(&store).await;
@@ -899,6 +912,7 @@ impl Library {
                     is_pinned: p.is_pinned,
                     covers,
                     cover: p.cover.clone(),
+                    description: p.description.clone(),
                     device_name: None,
                     device_id: None,
                 }
@@ -922,6 +936,7 @@ impl Library {
                     .take(4)
                     .collect(),
                 cover: None,
+                description: None,
                 device_name: Some(p.device_name.clone()),
                 device_id: Some(p.device_id.clone()),
             })
@@ -1068,7 +1083,8 @@ impl Library {
     }
 
     // resolves a local or mirrored playlist to its title, cover choice, and songs for the collection page
-    pub async fn playlist_songs(&self, id: &str) -> Option<(String, Option<String>, Vec<SongItem>)> {
+    // a playlist's name, cover, description and songs, for its page
+    pub async fn playlist_songs(&self, id: &str) -> Option<(String, Option<String>, Option<String>, Vec<SongItem>)> {
         let store = self.data.read().await;
         if let Some(p) = store.playlists.iter().find(|p| p.id == id) {
             let songs = p
@@ -1076,7 +1092,7 @@ impl Library {
                 .iter()
                 .filter_map(|sid| store.songs.get(sid).map(|s| s.item.clone()))
                 .collect();
-            return Some((p.name.clone(), p.cover.clone(), songs));
+            return Some((p.name.clone(), p.cover.clone(), p.description.clone(), songs));
         }
         if let Some(p) = store.mirrored.iter().find(|p| p.id == id) {
             let songs = p
@@ -1084,10 +1100,15 @@ impl Library {
                 .iter()
                 .filter_map(|sid| store.songs.get(sid).map(|s| s.item.clone()))
                 .collect();
-            return Some((p.name.clone(), None, songs));
+            return Some((p.name.clone(), None, None, songs));
         }
         None
     }
+}
+
+// a fresh id for a playlist about to be made
+pub fn new_playlist_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 #[cfg(test)]
@@ -1140,7 +1161,7 @@ mod tests {
         let dir = temp_dir("cleanup");
         let path = dir.join("Library.json");
         let lib = Library::open(path.clone());
-        let created = lib.create_playlist("Road trip".into()).await;
+        let created = lib.create_playlist(new_playlist_id(), "Road trip".into(), None, None).await;
 
         let covers = lib.covers_dir();
         fs::create_dir_all(&covers).unwrap();

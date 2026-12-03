@@ -1,0 +1,803 @@
+// the sheet every menu shares, the phone's song menu look (YouTubeSongMenu.kt), big cards up top and groups of rows under, rising from the button or pointer that opened it
+
+use super::settings_prefs::{animated_covers_enabled, canvas_high_quality, pref_bool, set_pref, yt_video_enabled};
+use super::Shell;
+use crate::backend::{CollectionId, PlaylistEdit, LOCAL_LIKED_ID};
+use crate::gfx::{Color, Rect, Scene, TextSystem};
+use crate::pages::Opened;
+use crate::theme::{bold, font, TEXT, TEXT_SECONDARY};
+use crate::ui::{col, div, icon, id, id_at, row, text, El, Id, Ui};
+use crate::widgets::{bounce, hover};
+use mochy_core::youtube::models::{AlbumItem, PlaylistItem, SongItem, YTItem};
+use serde_json::json;
+
+pub(super) const PANEL: Color = Color::hex(0x232323);
+pub(super) const TILE: Color = Color::hex(0x333333);
+pub(super) const TILE_LIT: Color = Color::hex(0x414141);
+const DANGER: Color = Color::hex(0xff8a80);
+
+// fixed sizes, so the panel's height is known before it's laid out and it can sit right on its button
+const WIDTH: f32 = 290.0;
+const PAD: f32 = 10.0;
+const GAP: f32 = 8.0;
+const CARD_H: f32 = 74.0;
+const ROW_H: f32 = 40.0;
+const HEAD_H: f32 = 40.0;
+const NOTE_H: f32 = 40.0;
+
+// what a sheet is about
+#[derive(Clone, Debug)]
+pub(crate) enum Target {
+    // a song, with the playlist of yours or the queue spot it was opened from so it can be taken out of there
+    Song { song: SongItem, playlist: Option<String>, queued: Option<usize> },
+    Album(AlbumItem),
+    Playlist(PlaylistItem),
+    // a playlist living here, editable when it was made on this computer rather than mirrored from a phone or the liked songs
+    Own { id: String, name: String, editable: bool },
+    Artist { id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    Download,
+    PlayNext,
+    AddToPlaylist,
+    Share,
+    ViewAlbum,
+    ViewArtist,
+    StartRadio,
+    AddToQueue,
+    Play,
+    Shuffle,
+    RemoveFromPlaylist,
+    RemoveFromQueue,
+    Edit,
+    Pin,
+    Delete,
+    SongDetails,
+    ToggleYtVideo,
+    ToggleHqCovers,
+    SleepTimer,
+}
+
+// one card or row, what it does, its icon and its words
+#[derive(Clone, Copy)]
+struct Item(Act, &'static str, &'static str);
+
+// what the sheet shows, its actions or one of the sub views that open in the same panel
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Page {
+    #[default]
+    Actions,
+    Playlists,
+    Delete,
+    SongDetails,
+    AboutSong,
+    AboutSource,
+    StreamInfo,
+    SleepTimer,
+}
+
+// what to do with a list of songs once they're here
+#[derive(Clone, Debug)]
+enum Then {
+    Play,
+    Shuffle,
+    PlayNext,
+    AddToQueue,
+    Radio,
+    AddTo(String, String),
+    NewPlaylist,
+}
+
+// whose songs a sheet is waiting on
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Waiting {
+    Collection(CollectionId),
+    Artist(String),
+}
+
+#[derive(Default)]
+pub(crate) struct SheetState {
+    open: bool,
+    // kept after it closes, so the sheet fades out showing what it showed
+    target: Option<Target>,
+    page: Page,
+    // true when a sub view was entered from the actions page so back returns there instead of closing
+    return_to_actions: bool,
+    anchor: Id,
+    at: Option<(f32, f32)>,
+    // a play, shuffle or add that's waiting for an album's, playlist's or artist's songs to arrive
+    pending: Option<(Waiting, Then)>,
+}
+
+impl SheetState {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub(super) fn set_page(&mut self, page: Page) {
+        self.page = page;
+    }
+
+    // steps back one nested page inside the same panel before closing the sheet
+    pub fn step_back(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        match self.page {
+            Page::AboutSource => self.page = Page::AboutSong,
+            Page::AboutSong | Page::StreamInfo => self.page = Page::SongDetails,
+            Page::SongDetails | Page::SleepTimer if self.return_to_actions => self.page = Page::Actions,
+            Page::Playlists | Page::Delete => self.page = Page::Actions,
+            _ => self.open = false,
+        }
+        true
+    }
+}
+
+// opens a sheet beside the button it came from, or at the pointer for a right click
+pub(super) fn open(shell: &mut Shell, target: Target, anchor: Id, at: Option<(f32, f32)>) {
+    let s = &mut shell.sheet;
+    s.open = true;
+    s.target = Some(target);
+    s.page = Page::Actions;
+    s.return_to_actions = true;
+    s.anchor = anchor;
+    s.at = at;
+}
+
+// opens song details right over the title and artist text in the same menu panel style
+pub(super) fn open_song_details(shell: &mut Shell, song: SongItem, anchor: Id) {
+    shell.lyrics_menu = None;
+    shell.song_about.prepare(&song);
+    shell.backend.song_about(song.clone());
+    let s = &mut shell.sheet;
+    s.open = true;
+    s.target = Some(Target::Song { song, playlist: None, queued: None });
+    s.page = Page::SongDetails;
+    s.return_to_actions = false;
+    s.anchor = anchor;
+    s.at = None;
+}
+
+// opens the sleep timer right over its badge in the same menu panel style
+pub(super) fn open_sleep_timer(shell: &mut Shell, anchor: Id) {
+    let Some(song) = shell.current.clone() else { return };
+    shell.lyrics_menu = None;
+    let s = &mut shell.sheet;
+    s.open = true;
+    s.target = Some(Target::Song { song, playlist: None, queued: None });
+    s.page = Page::SleepTimer;
+    s.return_to_actions = false;
+    s.anchor = anchor;
+    s.at = None;
+}
+
+// a right click on any card or row, songs, albums, playlists and artists each get their own sheet
+pub(super) fn open_item(shell: &mut Shell, item: YTItem, anchor: Id, at: Option<(f32, f32)>) {
+    let target = match item {
+        YTItem::Song(song) => Target::Song { song, playlist: None, queued: None },
+        YTItem::Album(album) => Target::Album(album),
+        YTItem::Artist(artist) => Target::Artist { id: artist.id },
+        YTItem::Playlist(p) => match own_playlist(shell, &p.id) {
+            Some(editable) => Target::Own { id: p.id, name: p.title, editable },
+            None => Target::Playlist(p),
+        },
+    };
+    open(shell, target, anchor, at);
+}
+
+// a song in an open album or playlist, and in one of yours it can be taken out from here
+pub(super) fn open_listed(shell: &mut Shell, song: SongItem, list: &CollectionId, anchor: Id, at: Option<(f32, f32)>) {
+    let playlist = match list {
+        CollectionId::Playlist(pid) if own_playlist(shell, pid) == Some(true) => Some(pid.clone()),
+        _ => None,
+    };
+    open(shell, Target::Song { song, playlist, queued: None }, anchor, at);
+}
+
+// a song in the queue, which can be taken out of it from here
+pub(super) fn open_queued(shell: &mut Shell, song: SongItem, spot: usize, anchor: Id, at: Option<(f32, f32)>) {
+    open(shell, Target::Song { song, playlist: None, queued: Some(spot) }, anchor, at);
+}
+
+// one of the playlists made on this computer, the ones you can change
+pub(super) fn is_yours(shell: &Shell, playlist_id: &str) -> bool {
+    own_playlist(shell, playlist_id) == Some(true)
+}
+
+// whether a playlist lives here, and if so whether it can be changed
+fn own_playlist(shell: &Shell, playlist_id: &str) -> Option<bool> {
+    if playlist_id == LOCAL_LIKED_ID {
+        return Some(false);
+    }
+    let snap = shell.library.snapshot()?;
+    let found = snap.playlists.iter().chain(&snap.device_playlists).find(|p| p.id == playlist_id)?;
+    Some(found.device_id.is_none())
+}
+
+// the cards and groups of rows each kind of sheet shows, in the phone's order
+fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
+    let play = [Item(Act::Play, "play", "Play"), Item(Act::Shuffle, "shuffle", "Shuffle")];
+    let lists = [Item(Act::PlayNext, "playlistPlay", "Play next"), Item(Act::AddToQueue, "queueMusic", "Add to queue"), Item(Act::AddToPlaylist, "playlistAdd", "Add to a playlist")];
+    match target {
+        Target::Song { song, playlist, queued } => {
+            let from_player = shell.sheet.anchor == id("fp-more");
+            let mut groups = vec![
+                vec![Item(Act::AddToPlaylist, "playlistAdd", "Add to a playlist"), Item(Act::Share, "share", "Share"), Item(Act::ViewAlbum, "album", "View album"), Item(Act::ViewArtist, "artist", "View artist")],
+                vec![Item(Act::StartRadio, "radio", "Start radio"), Item(Act::AddToQueue, "queueMusic", "Add to queue")],
+            ];
+            if from_player {
+                groups.push(vec![
+                    Item(Act::SongDetails, "info", "Song details"),
+                    Item(Act::ToggleYtVideo, "play", "YouTube video"),
+                    Item(Act::ToggleHqCovers, "sparkles", "High quality covers"),
+                    Item(Act::SleepTimer, "clock", "Sleep timer"),
+                ]);
+            }
+            let mut take_out = Vec::new();
+            if playlist.is_some() {
+                take_out.push(Item(Act::RemoveFromPlaylist, "close", "Remove from this playlist"));
+            }
+            // the playing song can't leave the queue from under itself
+            if queued.is_some_and(|i| i != shell.index) {
+                take_out.push(Item(Act::RemoveFromQueue, "close", "Remove from queue"));
+            }
+            if !take_out.is_empty() {
+                groups.push(take_out);
+            }
+            let download = match song.source.as_deref() {
+                Some(s) if s.starts_with("link:") => "Download to this computer",
+                _ => "Download",
+            };
+            ([Item(Act::Download, "download", download), Item(Act::PlayNext, "playlistPlay", "Play next")], groups)
+        }
+        Target::Album(album) => {
+            let mut more = vec![Item(Act::Share, "share", "Share")];
+            if album.artists.iter().any(|a| a.id.is_some()) {
+                more.push(Item(Act::ViewArtist, "artist", "View artist"));
+            }
+            (play, vec![lists.to_vec(), more])
+        }
+        Target::Playlist(_) => (play, vec![lists.to_vec(), vec![Item(Act::StartRadio, "radio", "Start radio"), Item(Act::Share, "share", "Share")]]),
+        Target::Own { id, editable, .. } => {
+            let mut groups = vec![lists.to_vec()];
+            if *editable {
+                let pinned = shell.library.snapshot().is_some_and(|s| s.playlists.iter().any(|p| p.id == *id && p.is_pinned));
+                groups.push(vec![Item(Act::Edit, "list", "Edit"), Item(Act::Pin, "pin", if pinned { "Unpin" } else { "Pin" }), Item(Act::Delete, "close", "Delete")]);
+            }
+            (play, groups)
+        }
+        Target::Artist { .. } => ([Item(Act::Shuffle, "shuffle", "Shuffle"), Item(Act::StartRadio, "radio", "Start radio")], vec![vec![Item(Act::Share, "share", "Share")]]),
+    }
+}
+
+fn act_id(act: Act) -> Id {
+    id_at("sheet-act", act as usize)
+}
+
+// what the sheet's clicks do, most put it away
+pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
+    if ui.clicked(id("fp-more")) {
+        match shell.current.clone().filter(|_| !(shell.sheet.open && shell.sheet.anchor == id("fp-more"))) {
+            Some(song) => open(shell, Target::Song { song, playlist: None, queued: None }, id("fp-more"), None),
+            None => shell.sheet.open = false,
+        }
+        return;
+    }
+    if ui.clicked(id("fp-song-info")) {
+        match shell.current.clone().filter(|_| !(shell.sheet.open && shell.sheet.anchor == id("fp-song-info"))) {
+            Some(song) => open_song_details(shell, song, id("fp-song-info")),
+            None => shell.sheet.open = false,
+        }
+        return;
+    }
+    if ui.clicked(id("fp-sleep-badge")) {
+        if shell.sheet.open && shell.sheet.anchor == id("fp-sleep-badge") {
+            shell.sheet.open = false;
+        } else {
+            open_sleep_timer(shell, id("fp-sleep-badge"));
+        }
+        return;
+    }
+    if !shell.sheet.open {
+        return;
+    }
+    if ui.clicked(id("sheet-scrim")) {
+        shell.sheet.open = false;
+        return;
+    }
+    let Some(target) = shell.sheet.target.clone() else { return };
+    match shell.sheet.page {
+        Page::Actions => action_clicks(shell, ui, target),
+        Page::Playlists => playlist_clicks(shell, ui, target),
+        Page::Delete => delete_clicks(shell, ui, target),
+        page @ (Page::SongDetails | Page::AboutSong | Page::AboutSource | Page::StreamInfo) => {
+            if let Target::Song { song, .. } = target {
+                super::song_details::clicks(shell, ui, page, &song);
+            }
+        }
+        Page::SleepTimer => super::sleep_timer::clicks(shell, ui),
+    }
+}
+
+fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
+    let (cards, groups) = layout(shell, &target);
+    let Some(act) = cards.iter().chain(groups.iter().flatten()).map(|i| i.0).find(|a| ui.clicked(act_id(*a))) else { return };
+    // these open a sub view in the same anchored panel instead of creating a new sheet
+    let next_page = match act {
+        Act::AddToPlaylist => Some(Page::Playlists),
+        Act::Delete => Some(Page::Delete),
+        Act::SongDetails => Some(Page::SongDetails),
+        Act::SleepTimer => Some(Page::SleepTimer),
+        _ => None,
+    };
+    if let Some(page) = next_page {
+        if page == Page::SongDetails {
+            if let Target::Song { song, .. } = &target {
+                shell.song_about.prepare(song);
+                shell.backend.song_about(song.clone());
+            }
+        }
+        shell.sheet.return_to_actions = true;
+        shell.sheet.page = page;
+        return;
+    }
+    // these keep the sheet open while flipping a player toggle in place
+    if matches!(act, Act::ToggleYtVideo | Act::ToggleHqCovers) {
+        match act {
+            Act::ToggleYtVideo => {
+                let was = pref_bool(&shell.settings, &["nowPlaying", "ytVideoBackground"], false);
+                set_pref(&mut shell.settings, &["nowPlaying", "ytVideoBackground"], json!(!was));
+                shell.backend.update_settings(shell.settings.clone());
+                if yt_video_enabled(&shell.settings) {
+                    if let Some(song) = shell.current.clone() {
+                        shell.backend.video_stream(song, canvas_high_quality(&shell.settings));
+                    }
+                    shell.toast("YouTube video enabled.".into());
+                } else {
+                    shell.toast("YouTube video turned off.".into());
+                }
+            }
+            Act::ToggleHqCovers => {
+                let was = pref_bool(&shell.settings, &["nowPlaying", "canvasBestQuality"], true);
+                set_pref(&mut shell.settings, &["nowPlaying", "canvasBestQuality"], json!(!was));
+                shell.backend.update_settings(shell.settings.clone());
+                let hq = canvas_high_quality(&shell.settings);
+                if let Some(song) = shell.current.clone() {
+                    if animated_covers_enabled(&shell.settings) {
+                        shell.backend.canvas(song.clone(), hq);
+                    }
+                    if yt_video_enabled(&shell.settings) {
+                        shell.backend.video_stream(song, hq);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    shell.sheet.open = false;
+    match (act, &target) {
+        (Act::Download, Target::Song { song, .. }) => match song.source.as_deref() {
+            Some(s) if s.starts_with("link:") => {
+                shell.backend.save_from_device(song.clone());
+                shell.toast("Downloading from the phone...".into());
+            }
+            Some("local") => shell.toast("u sure bud its already exist in ur device.".into()),
+            _ => shell.toast("downloadin... 67%... failed, not yet on desktop".into()),
+        },
+        (Act::PlayNext, Target::Song { song, .. }) => {
+            let again = shell.current.as_ref().is_some_and(|c| c.id == song.id);
+            shell.play_next(song.clone());
+            shell.toast(if again { "It'll play again right after this." } else { "It'll play next." }.into());
+        }
+        (Act::AddToQueue, Target::Song { song, .. }) => {
+            shell.add_to_queue(song.clone());
+            shell.toast("Added to the end of the queue.".into());
+        }
+        (Act::StartRadio, Target::Song { song, .. }) => {
+            // the playing song keeps going with its radio behind it, and any other song starts its own
+            if shell.current.as_ref().is_some_and(|c| c.id == song.id) {
+                shell.start_radio();
+            } else {
+                shell.pick(song.clone());
+            }
+            shell.toast("Starting a radio from this song.".into());
+        }
+        (Act::Share, _) => share(shell, &target),
+        (Act::ViewAlbum, Target::Song { song, .. }) => match song.album.clone() {
+            Some(album) => {
+                shell.full_open = false;
+                shell.open(Opened { id: CollectionId::Album(album.id), title: album.name, cover: Some(song.thumbnail.clone()) }, ui.clicked_rect());
+            }
+            None => shell.toast("oh uh its not in album".into()),
+        },
+        (Act::ViewArtist, _) => {
+            let artists = match &target {
+                Target::Song { song, .. } => song.artists.clone(),
+                Target::Album(album) => album.artists.clone(),
+                _ => Vec::new(),
+            };
+            match artists.into_iter().find(|a| a.id.is_some()) {
+                Some(a) => {
+                    shell.full_open = false;
+                    shell.open_artist(a.id.unwrap_or_default(), a.name, ui.clicked_rect());
+                }
+                None => shell.toast("This artist doesn't have a page on YouTube Music.".into()),
+            }
+        }
+        (Act::RemoveFromPlaylist, Target::Song { song, playlist: Some(playlist_id), .. }) => {
+            shell.backend.playlist(PlaylistEdit::Remove { song_id: song.id.clone(), playlist_id: playlist_id.clone() });
+        }
+        (Act::RemoveFromQueue, Target::Song { song, queued: Some(at), .. }) => {
+            // the queue may have moved on since the sheet opened, so the song is found again by id
+            let still_there = shell.queue.get(*at).is_some_and(|s| s.id == song.id);
+            let spot = if still_there { Some(*at) } else { shell.queue.iter().enumerate().skip(shell.index + 1).find(|(_, s)| s.id == song.id).map(|(i, _)| i) };
+            if let Some(spot) = spot {
+                shell.remove_from_queue(spot);
+                shell.toast("Taken out of the queue.".into());
+            }
+        }
+        (Act::Pin, Target::Own { id, .. }) => shell.backend.playlist(PlaylistEdit::TogglePin(id.clone())),
+        (Act::Edit, Target::Own { id, .. }) => super::playlist_form::open_edit(shell, id),
+        (Act::Play, _) => with_songs(shell, &target, Then::Play),
+        (Act::Shuffle, _) => with_songs(shell, &target, Then::Shuffle),
+        (Act::PlayNext, _) => with_songs(shell, &target, Then::PlayNext),
+        (Act::AddToQueue, _) => with_songs(shell, &target, Then::AddToQueue),
+        (Act::StartRadio, _) => with_songs(shell, &target, Then::Radio),
+        _ => {}
+    }
+}
+
+// the picker's clicks, back, a new playlist made with these songs, or one of yours
+fn playlist_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
+    if ui.clicked(id("sheet-back")) {
+        shell.sheet.page = Page::Actions;
+        return;
+    }
+    if ui.clicked(id("sheet-create")) {
+        shell.sheet.open = false;
+        with_songs(shell, &target, Then::NewPlaylist);
+        return;
+    }
+    let lists = writable_playlists(shell, &target);
+    if let Some((pid, pname)) = lists.into_iter().enumerate().find(|(i, _)| ui.clicked(id_at("sheet-list", *i))).map(|(_, l)| l) {
+        shell.sheet.open = false;
+        with_songs(shell, &target, Then::AddTo(pid, pname));
+    }
+}
+
+fn delete_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
+    if ui.clicked(id("sheet-back")) || ui.clicked(id("sheet-cancel")) {
+        shell.sheet.page = Page::Actions;
+        return;
+    }
+    if let (true, Target::Own { id: playlist_id, .. }) = (ui.clicked(id("sheet-confirm")), &target) {
+        shell.sheet.open = false;
+        shell.backend.playlist(PlaylistEdit::Delete(playlist_id.clone()));
+    }
+}
+
+// the playlists made on this computer, leaving out the one the sheet is about (the ones mirrored from a phone can't take new songs here)
+fn writable_playlists(shell: &Shell, target: &Target) -> Vec<(String, String)> {
+    let skip = match target {
+        Target::Own { id, .. } => Some(id.as_str()),
+        _ => None,
+    };
+    let Some(snap) = shell.library.snapshot() else { return Vec::new() };
+    snap.playlists.iter().filter(|p| p.device_id.is_none() && Some(p.id.as_str()) != skip).map(|p| (p.id.clone(), p.name.clone())).collect()
+}
+
+fn share(shell: &mut Shell, target: &Target) {
+    let link = match target {
+        Target::Song { song, .. } => format!("https://music.youtube.com/watch?v={}", song.id),
+        Target::Album(album) => match &album.playlist_id {
+            Some(list) => format!("https://music.youtube.com/playlist?list={list}"),
+            None => format!("https://music.youtube.com/browse/{}", album.browse_id),
+        },
+        Target::Playlist(p) => format!("https://music.youtube.com/playlist?list={}", p.id.strip_prefix("VL").unwrap_or(&p.id)),
+        Target::Artist { id, .. } => format!("https://music.youtube.com/channel/{id}"),
+        Target::Own { .. } => return shell.toast("Playlists on this computer don't have a link to share yet.".into()),
+    };
+    let copied = crate::system::copy_text(link);
+    shell.toast(if copied { "Link copied." } else { "Couldn't copy the link. Try again in a moment." }.into());
+}
+
+// does then with the target's songs, straight away for a song or a collection that's already open, otherwise once they've loaded
+fn with_songs(shell: &mut Shell, target: &Target, then: Then) {
+    let waiting = match target {
+        Target::Song { song, .. } => return finish(shell, vec![song.clone()], then),
+        Target::Album(album) => Waiting::Collection(CollectionId::Album(album.browse_id.clone())),
+        Target::Playlist(p) => Waiting::Collection(CollectionId::Playlist(p.id.clone())),
+        Target::Own { id, .. } => Waiting::Collection(CollectionId::Playlist(id.clone())),
+        Target::Artist { id, .. } => Waiting::Artist(id.clone()),
+    };
+    if let Waiting::Collection(cid) = &waiting {
+        let open = shell.route.as_ref().filter(|r| r.opened.id == *cid).and_then(|r| r.loaded.as_ref()).and_then(|l| l.as_ref().ok());
+        if let Some(songs) = open.map(|c| c.songs.clone()) {
+            return finish(shell, songs, then);
+        }
+    }
+    match &waiting {
+        Waiting::Collection(cid) => shell.backend.collection(cid.clone()),
+        Waiting::Artist(artist_id) => shell.backend.artist(artist_id),
+    }
+    shell.sheet.pending = Some((waiting, then));
+}
+
+// an album's or playlist's songs came in, and a sheet may be waiting on them
+pub(super) fn collection_arrived(shell: &mut Shell, cid: &CollectionId, songs: Option<Vec<SongItem>>) {
+    arrived(shell, &Waiting::Collection(cid.clone()), songs);
+}
+
+pub(super) fn artist_arrived(shell: &mut Shell, artist_id: &str, songs: Option<Vec<SongItem>>) {
+    arrived(shell, &Waiting::Artist(artist_id.to_string()), songs);
+}
+
+fn arrived(shell: &mut Shell, what: &Waiting, songs: Option<Vec<SongItem>>) {
+    if shell.sheet.pending.as_ref().is_none_or(|(w, _)| w != what) {
+        return;
+    }
+    let Some((_, then)) = shell.sheet.pending.take() else { return };
+    match songs {
+        Some(songs) => finish(shell, songs, then),
+        None => shell.toast("Couldn't load the songs. Check your connection and try again.".into()),
+    }
+}
+
+fn finish(shell: &mut Shell, songs: Vec<SongItem>, then: Then) {
+    let Some(first) = songs.first().cloned() else {
+        return shell.toast("nothing here".into());
+    };
+    let count = songs.len();
+    match then {
+        Then::Play => shell.play_list(songs, 0),
+        Then::Shuffle => {
+            shell.play_list(songs, 0);
+            shell.set_shuffle(true);
+        }
+        Then::PlayNext => {
+            // each one goes straight after the playing song, so going backwards keeps them in order
+            for song in songs.into_iter().rev() {
+                shell.play_next(song);
+            }
+            shell.toast(if count == 1 { "It'll play next.".into() } else { format!("{count} songs will play next.") });
+        }
+        Then::AddToQueue => {
+            for song in songs {
+                shell.add_to_queue(song);
+            }
+            shell.toast(if count == 1 { "Added to the end of the queue.".into() } else { format!("Added {count} songs to the queue.") });
+        }
+        Then::Radio => {
+            shell.pick(first);
+            shell.toast("Starting a radio.".into());
+        }
+        Then::AddTo(playlist_id, name) => shell.backend.playlist(PlaylistEdit::AddAll { songs, playlist_id, name }),
+        Then::NewPlaylist => super::playlist_form::open_new(shell, songs),
+    }
+}
+
+// under its button (or the pointer) when there's room, above it otherwise, left aligned for left side anchors and right aligned for right side anchors
+pub(super) fn place(ui: &Ui, anchor: Id, at: Option<(f32, f32)>, w: f32, h: f32, width: f32, ph: f32) -> (Rect, f32) {
+    let anchor = match at {
+        Some((x, y)) => Rect::new(x + width, y, 0.0, 0.0),
+        None => ui.rect(anchor).unwrap_or(Rect::new(w - 64.0, h - 128.0, 36.0, 36.0)),
+    };
+    let below = anchor.bottom() + 8.0 + ph <= h - 16.0;
+    let y = if below { anchor.bottom() + 8.0 } else { (anchor.y - 10.0 - ph).max(16.0) };
+    let x = if at.is_none() && anchor.x + anchor.w * 0.5 < w * 0.5 { anchor.x } else { anchor.right() - width };
+    let rect = Rect::new(x.clamp(16.0, (w - width - 16.0).max(16.0)), y, width, ph);
+    (rect, if below { -1.0 } else { 1.0 })
+}
+
+// the sheet's own card, rising a little toward where it opened from as it fades in
+pub(super) fn panel<'a>(me: Id, open: f32, rise: f32, width: f32, ph: f32, pad: f32) -> El<'a> {
+    col()
+        .id(me)
+        .w_full()
+        .h_full()
+        .p(pad)
+        .gap(GAP)
+        .radius(24.0)
+        .bg(PANEL)
+        .stroke(0.75, Color::WHITE.with_alpha(0.06))
+        .shadow(16.0, 40.0, Color::BLACK.with_alpha(0.45))
+        .opacity(open)
+        .scale(0.94 + 0.06 * open)
+        .offset(width * 0.03 * (1.0 - open), rise * ph * 0.04 * (1.0 - open))
+}
+
+// a light dim, and a click anywhere outside puts the sheet away
+pub(super) fn scrim(ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, me: Id, open: f32, w: f32, h: f32) {
+    let full = Rect::new(0.0, 0.0, w, h);
+    scene.fill(full, 0.0, Color::BLACK.with_alpha(0.3 * open));
+    ui.render(scene, text_system, div().id(me).w_full().h_full(), full);
+}
+
+pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, scale: f32) {
+    let showing = shell.sheet.open;
+    let open = ui.flag(id("sheet"), showing, if showing { 0.32 } else { 0.22 });
+    if open < 0.001 {
+        return;
+    }
+    let Some(target) = shell.sheet.target.clone() else { return };
+    let page = shell.sheet.page;
+    let show_back = shell.sheet.return_to_actions;
+    let anchor = shell.sheet.anchor;
+    let at = shell.sheet.at;
+    scrim(ui, scene, text_system, id("sheet-scrim"), open, w, h);
+    let width = match page {
+        Page::Actions | Page::Playlists | Page::Delete => WIDTH,
+        Page::SongDetails | Page::AboutSource | Page::SleepTimer => 320.0,
+        Page::AboutSong | Page::StreamInfo => 360.0,
+    }
+    .min((w - 32.0).max(260.0));
+    let (body, ph) = match page {
+        Page::Actions => actions(shell, ui, &target),
+        Page::Playlists => playlists(shell, ui, &target),
+        Page::Delete => confirm_delete(ui, &target),
+        Page::SongDetails | Page::AboutSong | Page::AboutSource | Page::StreamInfo => match &target {
+            Target::Song { song, .. } => super::song_details::build(shell, ui, page, song, show_back, scale),
+            _ => (Vec::new(), 120.0),
+        },
+        Page::SleepTimer => super::sleep_timer::build(shell, ui, show_back),
+    };
+    let clamped = ph.min((h - 32.0).max(240.0));
+    let (rect, rise) = place(ui, anchor, at, w, h, width, clamped);
+    let scrollable = ph > clamped || matches!(page, Page::AboutSong | Page::StreamInfo | Page::SongDetails | Page::SleepTimer);
+    let inner = if scrollable {
+        col().scroll_y(id("sheet-scroll")).w_full().grow(1.0).min_h(0.0).gap(GAP).children(body)
+    } else {
+        col().w_full().gap(GAP).children(body)
+    };
+    let sheet = panel(id("sheet-panel"), open, rise, width, clamped, PAD).child(inner);
+    ui.render(scene, text_system, sheet, rect);
+}
+
+fn actions<'a>(shell: &Shell, ui: &mut Ui, target: &Target) -> (Vec<El<'a>>, f32) {
+    let (cards, groups) = layout(shell, target);
+    let rows: usize = groups.iter().map(Vec::len).sum();
+    let ph = PAD * 2.0 + CARD_H + GAP * groups.len() as f32 + ROW_H * rows as f32;
+    let mut body = vec![cards.iter().fold(row().gap(GAP), |r, item| r.child(card(ui, *item)))];
+    for group in &groups {
+        body.push(group.iter().fold(col().radius(16.0).bg(TILE).clip(), |list, item| list.child(menu_row(shell, ui, *item))));
+    }
+    (body, ph)
+}
+
+// the playlist picker, a new one made from these songs up top, then yours
+fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, target: &Target) -> (Vec<El<'a>>, f32) {
+    let lists = writable_playlists(shell, target);
+    let list_h = (lists.len() as f32 * ROW_H).min(ROW_H * 7.0);
+    let ph = PAD * 2.0 + HEAD_H + GAP + ROW_H + if lists.is_empty() { 0.0 } else { GAP + list_h };
+    let create = id("sheet-create");
+    let create_lit = hover(ui, create);
+    let new_row = row()
+        .id(create)
+        .h(ROW_H)
+        .px(14.0)
+        .gap(12.0)
+        .radius(16.0)
+        .align_center()
+        .bg(TILE.lerp(TILE_LIT, create_lit))
+        .child(icon("plus", 15.0, TEXT))
+        .child(text("New playlist", bold(13.5, TEXT)));
+    let mut body = vec![head(ui, "Add to a playlist"), new_row];
+    if !lists.is_empty() {
+        let mut list = col().scroll_y(id("sheet-lists")).h(list_h).radius(16.0).bg(TILE).clip();
+        for (i, (_, name)) in lists.into_iter().enumerate() {
+            let me = id_at("sheet-list", i);
+            let lit = hover(ui, me);
+            list = list.child(
+                row()
+                    .id(me)
+                    .h(ROW_H)
+                    .px(14.0)
+                    .gap(12.0)
+                    .align_center()
+                    .bg(TILE_LIT.with_alpha(lit))
+                    .child(icon("playlistAdd", 15.0, Color::WHITE.with_alpha(0.85)))
+                    .child(text(name, font(13.5, TEXT).lines(1)).grow(1.0).min_w(0.0)),
+            );
+        }
+        body.push(list);
+    }
+    (body, ph)
+}
+
+fn confirm_delete<'a>(ui: &mut Ui, target: &Target) -> (Vec<El<'a>>, f32) {
+    let ph = PAD * 2.0 + HEAD_H + GAP + NOTE_H + GAP + ROW_H + GAP + ROW_H;
+    let name = match target {
+        Target::Own { name, .. } => name.clone(),
+        _ => String::new(),
+    };
+    let note = text(format!("\u{201c}{name}\u{201d} will be gone from this computer. Its songs stay in your library."), font(13.0, TEXT_SECONDARY).line_height(1.35)).w_full().h(NOTE_H).px(4.0);
+    (vec![head(ui, "Delete this playlist?"), note, wide_button(ui, id("sheet-confirm"), "Delete", true, true), wide_button(ui, id("sheet-cancel"), "Keep it", true, false)], ph)
+}
+
+// a back button and the form's title
+pub(super) fn head<'a>(ui: &mut Ui, title: &'static str) -> El<'a> {
+    let back = id("sheet-back");
+    let lit = hover(ui, back);
+    row()
+        .h(HEAD_H)
+        .gap(10.0)
+        .align_center()
+        .child(row().id(back).size(32.0, 32.0).radius(16.0).center().bg(Color::WHITE.with_alpha(0.08 + 0.08 * lit)).child(icon("arrowLeft", 14.0, TEXT)))
+        .child(text(title, bold(14.5, TEXT)))
+}
+
+fn wide_button<'a>(ui: &mut Ui, me: Id, label: &'static str, ready: bool, danger: bool) -> El<'a> {
+    let lit = if ready { hover(ui, me) } else { 0.0 };
+    let press = bounce(ui, me, 1.0, 0.97);
+    let (bg, fg) = match (ready, danger) {
+        (false, _) => (TILE, Color::WHITE.with_alpha(0.4)),
+        (true, true) => (Color::rgba(1.0, 0.35, 0.35, 0.16 + 0.08 * lit), DANGER),
+        (true, false) => (TILE.lerp(TILE_LIT, lit), TEXT),
+    };
+    row().id(me).h(ROW_H).radius(14.0).center().bg(bg).scale(press).child(text(label, bold(13.5, fg)))
+}
+
+// a big card with its icon up top and its name along the bottom
+fn card<'a>(ui: &mut Ui, Item(act, glyph, name): Item) -> El<'a> {
+    let me = act_id(act);
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.0, 0.95);
+    col()
+        .id(me)
+        .grow(1.0)
+        .h(CARD_H)
+        .p(13.0)
+        .radius(16.0)
+        .justify_between()
+        .bg(TILE.lerp(TILE_LIT, lit))
+        .scale(press)
+        .child(icon(glyph, 18.0, TEXT))
+        .child(text(name, bold(13.5, TEXT)))
+}
+
+fn menu_row<'a>(shell: &Shell, ui: &mut Ui, Item(act, glyph, name): Item) -> El<'a> {
+    let me = act_id(act);
+    let lit = hover(ui, me);
+    let tint = if matches!(act, Act::Delete) { DANGER } else { TEXT };
+    let badge: Option<(String, bool)> = match act {
+        Act::ToggleYtVideo => {
+            let on = yt_video_enabled(&shell.settings);
+            Some((if on { "On".into() } else { "Off".into() }, on))
+        }
+        Act::ToggleHqCovers => {
+            let hq = canvas_high_quality(&shell.settings);
+            Some((if hq { "Best".into() } else { "Light".into() }, hq))
+        }
+        Act::SleepTimer => shell.sleep_timer.badge().map(|b| (b, true)),
+        _ => None,
+    };
+    let mut line = row()
+        .id(me)
+        .h(ROW_H)
+        .px(14.0)
+        .gap(12.0)
+        .align_center()
+        .bg(TILE_LIT.with_alpha(lit))
+        .child(icon(glyph, 16.0, tint.with_alpha(0.85)))
+        .child(text(name, font(13.5, tint)).grow(1.0).min_w(0.0));
+    if let Some((label, active)) = badge {
+        line = line.child(
+            row()
+                .px(8.0)
+                .py(3.0)
+                .radius(999.0)
+                .no_shrink()
+                .bg(if active { Color::WHITE.with_alpha(0.9) } else { Color::WHITE.with_alpha(0.1) })
+                .child(text(label, bold(11.0, if active { Color::BLACK } else { TEXT_SECONDARY }))),
+        );
+    }
+    line
+}

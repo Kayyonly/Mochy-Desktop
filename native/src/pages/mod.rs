@@ -22,8 +22,8 @@ pub struct Covers<'c> {
     pub scale: f32,
     pub picked: Option<SongItem>,
     pub opened: Option<Opened>,
-    // a song someone right-clicked (or pressed its more button on), for the song menu
-    pub menu: Option<SongItem>,
+    // a song, album, playlist or artist someone right-clicked (or pressed its more button on), for its sheet
+    pub menu: Option<YTItem>,
     // an artist someone clicked, their channel id and name
     pub artist: Option<(String, String)>,
 }
@@ -69,7 +69,7 @@ impl<'c> Covers<'c> {
 pub struct Picks {
     pub picked: Option<SongItem>,
     pub opened: Option<Opened>,
-    pub menu: Option<SongItem>,
+    pub menu: Option<YTItem>,
     pub artist: Option<(String, String)>,
 }
 

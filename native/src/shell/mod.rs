@@ -20,7 +20,8 @@ mod settings;
 mod settings_integrations;
 mod settings_modules;
 mod settings_prefs;
-mod song_menu;
+mod playlist_form;
+mod sheet;
 mod rail;
 mod toast;
 mod transition_picture;
@@ -114,14 +115,10 @@ pub struct Shell {
     // the full player and the queue over it
     pub full_open: bool,
     pub queue_open: bool,
-    // the song menu, which song it's for, and the button (or pointer spot) it opened from
-    pub song_menu: bool,
-    menu_song: Option<SongItem>,
-    menu_anchor: Id,
-    menu_at: Option<(f32, f32)>,
-    // the menu has turned into its playlist picker, and the name typed for a new playlist
-    menu_playlists: bool,
-    menu_new_name: String,
+    // the sheet every menu opens in, what it's about and where it opened from
+    pub sheet: sheet::SheetState,
+    // the phone's sheet for making a playlist or changing one of yours
+    pub playlist_form: playlist_form::PlaylistForm,
     // the playhead the lyrics follow, smoothed onto the frame clock, and when it was last worked out
     clock: f64,
     clock_at: f32,
@@ -276,12 +273,8 @@ impl Shell {
             toast: None,
             full_open: false,
             queue_open: false,
-            song_menu: false,
-            menu_song: None,
-            menu_anchor: id("fp-more"),
-            menu_at: None,
-            menu_playlists: false,
-            menu_new_name: String::new(),
+            sheet: sheet::SheetState::default(),
+            playlist_form: playlist_form::PlaylistForm::default(),
             clock: 0.0,
             clock_at: 0.0,
             full_progress: None,
@@ -578,6 +571,7 @@ impl Shell {
             Reply::Next { song_id, result } => self.accept_next(song_id, result),
             Reply::More { seed, result } => self.accept_more(seed, result),
             Reply::Collection { id, result } => {
+                sheet::collection_arrived(self, &id, result.as_ref().ok().map(|c| c.songs.clone()));
                 if let Some(page) = self.route.as_mut().filter(|p| p.opened.id == id) {
                     if let Ok(col_data) = &result {
                         if settings_prefs::animated_covers_enabled(&self.settings) {
@@ -598,6 +592,7 @@ impl Shell {
                 self.maybe_check_update();
             }
             Reply::Storage(stats) => self.storage = stats,
+            Reply::PickedPicture(path) => self.playlist_form.picked(path),
             Reply::Toast(msg) => {
                 self.modules.adding = false;
                 self.toast(msg);
@@ -615,6 +610,7 @@ impl Shell {
             Reply::Moods(result) => self.search.moods = Some(result),
             Reply::Category { browse_id, result } => self.search.accept_category(browse_id, result),
             Reply::Artist { id, result } => {
+                sheet::artist_arrived(self, &id, result.as_ref().ok().map(|d| crate::pages::artist::artist_songs(&d.page)));
                 if let Some(view) = self.artist.as_mut().filter(|a| a.id == id) {
                     if let Ok(data) = &result {
                         view.name = data.page.artist.title.clone();
@@ -768,7 +764,7 @@ impl Shell {
 
     pub fn open_menu_for_current(&mut self) {
         if let Some(song) = self.current.clone() {
-            song_menu::open(self, song, id("fp-more"), None);
+            sheet::open(self, sheet::Target::Song { song, playlist: None, queued: None }, id("fp-more"), None);
         }
     }
 
@@ -837,8 +833,8 @@ impl Shell {
         if let Some((id, name)) = picks.artist {
             self.open_artist(id, name, from);
         }
-        if let Some(song) = picks.menu {
-            song_menu::open(self, song, id("pointer-menu"), ui.input.pointer);
+        if let Some(item) = picks.menu {
+            sheet::open_item(self, item, id("pointer-menu"), ui.input.pointer);
         }
     }
 
@@ -961,7 +957,8 @@ impl Shell {
                 let from = self.pill_rect.unwrap_or(Rect::new(main.w * 0.5 - 230.0, 24.0, 460.0, 46.0));
                 player::draw(self, ui, scene, text, m.width, m.height, full, from, time);
             }
-            song_menu::draw(self, ui, scene, text, m.width, m.height);
+            sheet::draw(self, ui, scene, text, m.width, m.height, scene.scale());
+            playlist_form::draw(self, ui, scene, text, m.width, m.height, scene.scale());
             lyrics_menu::draw(self, ui, scene, text, m.width, m.height);
             remote::draw(self, ui, scene, text, m.width, m.height);
             settings::draw(self, ui, scene, text, m.width, m.height);
@@ -1026,8 +1023,9 @@ impl Shell {
             }
         } else if self.settings_ui.open {
             self.settings_ui.close(&self.backend);
-        } else if self.song_menu {
-            self.song_menu = false;
+        } else if self.playlist_form.is_open() {
+            self.playlist_form.close();
+        } else if self.sheet.step_back() {
         } else if self.lyrics_menu.is_some() {
             self.lyrics_menu = None;
         } else if self.remote_open {
@@ -1082,7 +1080,7 @@ impl Shell {
         if ui.clicked(id("fp-close")) {
             self.full_open = false;
             self.queue_open = false;
-            self.song_menu = false;
+            self.sheet.close();
         }
         if ui.clicked(id("fp-play")) {
             self.toggle_play();
@@ -1110,7 +1108,7 @@ impl Shell {
         if ui.clicked(id("fp-queue")) {
             self.queue_open = !self.queue_open;
         }
-        song_menu::clicks(self, ui);
+        sheet::clicks(self, ui);
         lyrics_menu::clicks(self, ui);
         window_controls::clicks(self, ui);
         if ui.clicked(id("fpq-shuffle")) {
@@ -1378,7 +1376,8 @@ impl Shell {
                 let picks = covers.take();
                 match action {
                     LibraryAction::Play(songs, i) => self.play_list(songs, i),
-                    LibraryAction::Menu(song) => song_menu::open(self, song, id("pointer-menu"), ui.input.pointer),
+                    LibraryAction::Menu(item) => sheet::open_item(self, item, id("pointer-menu"), ui.input.pointer),
+                    LibraryAction::NewPlaylist => playlist_form::open_new(self, Vec::new()),
                     other => {
                         if let Some(opened) = self.library.handle(other, &self.backend) {
                             self.open(opened, clicked_rect);
@@ -1477,7 +1476,7 @@ impl Shell {
             }
             Action::Menu(i, at_pointer) => {
                 if let Some(song) = songs.get(i).cloned() {
-                    song_menu::open(self, song, id_at("collection-more", i), if at_pointer { ui.input.pointer } else { None });
+                    sheet::open_listed(self, song, &reload, id_at("collection-more", i), if at_pointer { ui.input.pointer } else { None });
                 }
             }
         }

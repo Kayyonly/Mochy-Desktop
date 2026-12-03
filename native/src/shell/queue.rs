@@ -74,7 +74,7 @@ fn song_row<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, (i, title, artist, t
     let me = id_at("fpq-row", i);
     if ui.context_clicked(me) {
         if let Some(song) = shell.queue.get(i).cloned() {
-            super::song_menu::open(shell, song, me, ui.input.pointer);
+            super::sheet::open_queued(shell, song, i, me, ui.input.pointer);
         }
     }
     let lit = hover(ui, me);
