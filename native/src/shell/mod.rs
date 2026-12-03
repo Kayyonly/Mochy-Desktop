@@ -1265,7 +1265,7 @@ impl Shell {
         true
     }
 
-    fn handle_clicks(&mut self, ui: &Ui) {
+    fn handle_clicks(&mut self, ui: &mut Ui) {
         if ui.went_back() {
             self.step_back();
         }
@@ -1278,6 +1278,23 @@ impl Shell {
             self.tab = Tab::Library;
             self.close_route();
             self.close_artist();
+        }
+        let library_shortcut = if ui.clicked(id("rail-liked")) {
+            Some((2, false))
+        } else if ui.clicked(id("rail-new")) {
+            Some((1, true))
+        } else {
+            None
+        };
+        if let Some((filter, focus_name)) = library_shortcut {
+            self.tab = Tab::Library;
+            self.close_route();
+            self.close_artist();
+            self.library.close_picker();
+            let _ = self.library.handle(LibraryAction::Filter(filter), &self.backend);
+            if focus_name {
+                ui.focus(id("lib-new-name"));
+            }
         }
         if ui.clicked(id("nav-search")) {
             self.tab = Tab::Search;
