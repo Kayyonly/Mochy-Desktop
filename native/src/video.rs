@@ -3,19 +3,55 @@
 use crate::backend::Wake;
 use crate::gfx::{Gpu, ImageId, Renderer};
 use mochy_core::youtube::models::VideoStreamInfo;
-use rust_h264::decoder::{ChromaFormat, Frame};
+use rust_h264::decoder::{ChromaFormat, Frame, OrderedDecoder};
 use rust_h264::nal::{parse_avcc, parse_avcc_config};
-use rust_h264::threading::ThreadedDecoder;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 // keeps single clip downloads bounded so a bad playlist can never fill disk or ram
 const MAX_CLIP_BYTES: usize = 36 * 1024 * 1024;
 const MAX_PLAYLIST_SECS: f64 = 30.0;
+const H264_REORDER_DEPTH: usize = 6;
+const HIBERNATE_AFTER: Duration = Duration::from_secs(2);
+
+// double buffered rgba slot so video threads hand frames to the gpu with zero per frame heap allocations
+#[derive(Default)]
+pub(crate) struct FrameSlot {
+    ready: Option<Vec<u8>>,
+    spare: Option<Vec<u8>>,
+}
+
+impl FrameSlot {
+    pub(crate) fn publish(&mut self, buf: &mut Vec<u8>) {
+        let len = buf.len();
+        let mut next = self.spare.take().or_else(|| self.ready.take()).unwrap_or_else(|| vec![0u8; len]);
+        if next.len() != len {
+            next.resize(len, 0);
+        }
+        std::mem::swap(buf, &mut next);
+        self.ready = Some(next);
+    }
+
+    pub(crate) fn take_ready(&mut self) -> Option<Vec<u8>> {
+        self.ready.take()
+    }
+
+    pub(crate) fn recycle(&mut self, buf: Vec<u8>) {
+        if self.spare.is_none() {
+            self.spare = Some(buf);
+        }
+    }
+}
+
+// single shared http client for youtube video streaming so tls cert stores are never duplicated per song
+fn yt_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(20)).build().ok()).as_ref()
+}
 
 // one video sample inside a cached mp4 or fragmented mp4 file
 #[derive(Clone, Copy, Debug)]
@@ -717,12 +753,12 @@ pub(crate) fn resolve_link(base: &str, link: &str) -> String {
     }
 }
 
-// decodes a cached h.264 mp4 in a loop on the caller's thread, emitting center-cropped rgba frames
+// decodes a cached h.264 mp4 in a loop without spawning worker threads per frame
 pub(crate) struct PureH264Loop {
     data: Vec<u8>,
     track: Mp4Track,
     length_size: usize,
-    decoder: ThreadedDecoder,
+    decoder: Option<OrderedDecoder>,
     sample_idx: usize,
     pending: std::collections::VecDeque<Frame>,
     frame_time: Duration,
@@ -734,48 +770,55 @@ impl PureH264Loop {
         let track = Mp4Track::parse(&data)?;
         let cfg = parse_avcc_config(&track.avcc).ok()?;
         let length_size = cfg.length_size;
-        let mut decoder = ThreadedDecoder::new(2);
-        for nal in &cfg.sps_nals {
-            let _ = decoder.decode_nal(nal);
-        }
-        for nal in &cfg.pps_nals {
-            let _ = decoder.decode_nal(nal);
-        }
         let frame_time = track.frame_duration(None);
-        Some(Self {
+        let mut me = Self {
             data,
             track,
             length_size,
-            decoder,
+            decoder: None,
             sample_idx: 0,
             pending: std::collections::VecDeque::new(),
             frame_time,
-        })
+        };
+        if !me.restart() {
+            return None;
+        }
+        Some(me)
     }
 
     pub(crate) fn frame_time(&self) -> Duration {
         self.frame_time
     }
 
+    // releases the decoded picture buffer while the cover or banner is offscreen
+    pub(crate) fn hibernate(&mut self) {
+        self.decoder = None;
+        self.pending.clear();
+        self.sample_idx = 0;
+    }
+
     // resets to frame zero so the clip loops cleanly with no gap
     fn restart(&mut self) -> bool {
         let Ok(cfg) = parse_avcc_config(&self.track.avcc) else { return false };
-        let mut decoder = ThreadedDecoder::new(2);
+        let mut decoder = OrderedDecoder::with_max_depth(H264_REORDER_DEPTH);
         for nal in &cfg.sps_nals {
             let _ = decoder.decode_nal(nal);
         }
         for nal in &cfg.pps_nals {
             let _ = decoder.decode_nal(nal);
         }
-        self.decoder = decoder;
+        self.decoder = Some(decoder);
         self.sample_idx = 0;
         true
     }
 
-    // decodes the next display-order frame, wrapping around to the start when the clip finishes
+    // decodes the next display order frame, wrapping around to the start when the clip finishes
     pub(crate) fn next_frame(&mut self) -> Option<Frame> {
         if let Some(frame) = self.pending.pop_front() {
             return Some(frame);
+        }
+        if self.decoder.is_none() && !self.restart() {
+            return None;
         }
         let mut wraps = 0u8;
         while wraps < 2 {
@@ -787,16 +830,20 @@ impl PureH264Loop {
                     continue;
                 }
                 let nals = parse_avcc(&self.data[s.offset..end], self.length_size);
-                for nal in &nals {
-                    if let Ok(frames) = self.decoder.decode_nal(nal) {
-                        self.pending.extend(frames);
+                if let Some(dec) = self.decoder.as_mut() {
+                    for nal in &nals {
+                        if let Ok(frames) = dec.decode_nal(nal) {
+                            self.pending.extend(frames);
+                        }
                     }
                 }
                 if let Some(frame) = self.pending.pop_front() {
                     return Some(frame);
                 }
             }
-            self.pending.extend(self.decoder.flush());
+            if let Some(dec) = self.decoder.as_mut() {
+                self.pending.extend(dec.flush());
+            }
             if !self.restart() {
                 return None;
             }
@@ -809,111 +856,136 @@ impl PureH264Loop {
     }
 }
 
-// converts a decoded yuv420 or yuv422 frame into an opaque rgba buffer cropped from the middle like css object-fit cover
-pub(crate) fn yuv_to_rgba_cover(frame: &Frame, dst_w: u32, dst_h: u32, out: &mut [u8]) {
-    let (sw, sh) = (frame.width as usize, frame.height as usize);
-    let (dw, dh) = (dst_w as usize, dst_h as usize);
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || out.len() < dw * dh * 4 {
-        return;
-    }
+// caches source to destination coordinate tables across video frames so color conversion never allocates per frame
+#[derive(Default)]
+pub(crate) struct YuvScaler {
+    key: (usize, usize, usize, usize, bool),
+    x_luma: Vec<(usize, usize, i32)>,
+    x_chroma: Vec<usize>,
+    y_rows: Vec<(usize, usize, i32, usize)>,
+}
 
-    // center crop source window matching destination aspect ratio
-    let src_aspect = sw as f64 / sh as f64;
-    let dst_aspect = dw as f64 / dh as f64;
-    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
-        let cw = sh as f64 * dst_aspect;
-        ((sw as f64 - cw) * 0.5, 0.0, cw, sh as f64)
-    } else {
-        let ch = sw as f64 / dst_aspect;
-        (0.0, (sh as f64 - ch) * 0.5, sw as f64, ch)
-    };
+impl YuvScaler {
+    fn prepare(&mut self, sw: usize, sh: usize, dw: usize, dh: usize, cw: usize, ch: usize, yuv422: bool) {
+        let key = (sw, sh, dw, dh, yuv422);
+        if self.key == key && self.x_luma.len() == dw && self.y_rows.len() == dh {
+            return;
+        }
+        self.key = key;
+        self.x_luma.clear();
+        self.x_chroma.clear();
+        self.y_rows.clear();
+        self.x_luma.reserve(dw);
+        self.x_chroma.reserve(dw);
+        self.y_rows.reserve(dh);
 
-    let cw = frame.chroma_width() as usize;
-    let ch = frame.chroma_height() as usize;
-    let yuv422 = matches!(frame.chroma_format, ChromaFormat::Yuv422);
-    let ten_bit = frame.bit_depth > 8;
-    let max_x = sw - 1;
-    let max_y = sh - 1;
-    let max_cx = cw.saturating_sub(1);
-    let max_cy = ch.saturating_sub(1);
-
-    // precompute horizontal source luma and chroma coordinates so the inner loop has no divisions
-    let mut x_luma: Vec<(usize, usize, i32)> = Vec::with_capacity(dw);
-    let mut x_chroma: Vec<usize> = Vec::with_capacity(dw);
-    for dx in 0..dw {
-        let sx = (crop_x + (dx as f64 + 0.5) * crop_w / dw as f64 - 0.5).clamp(0.0, max_x as f64);
-        let x0 = sx.floor() as usize;
-        let x1 = (x0 + 1).min(max_x);
-        let fx = ((sx - x0 as f64) * 256.0) as i32;
-        x_luma.push((x0, x1, fx));
-        x_chroma.push((x0 >> 1).min(max_cx));
-    }
-
-    let y_plane = &frame.y;
-    let u_plane = &frame.u;
-    let v_plane = &frame.v;
-
-    // bt.709 limited-range integer matrix scaled by 256 for crisp hd video colors
-    for dy in 0..dh {
-        let sy = (crop_y + (dy as f64 + 0.5) * crop_h / dh as f64 - 0.5).clamp(0.0, max_y as f64);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(max_y);
-        let fy = ((sy - y0 as f64) * 256.0) as i32;
-        let cy = if yuv422 { y0.min(max_cy) } else { (y0 >> 1).min(max_cy) };
-        let row_y0 = y0 * sw;
-        let row_y1 = y1 * sw;
-        let row_c = cy * cw;
-        let dst_row = dy * dw * 4;
-
-        if !ten_bit {
-            for dx in 0..dw {
-                let (x0, x1, fx) = x_luma[dx];
-                let ifx = 256 - fx;
-                let ify = 256 - fy;
-                let p00 = y_plane[row_y0 + x0] as i32;
-                let p10 = y_plane[row_y0 + x1] as i32;
-                let p01 = y_plane[row_y1 + x0] as i32;
-                let p11 = y_plane[row_y1 + x1] as i32;
-                let top = p00 * ifx + p10 * fx;
-                let bot = p01 * ifx + p11 * fx;
-                let luma = ((top * ify + bot * fy + 32768) >> 16) - 16;
-
-                let ci = row_c + x_chroma[dx];
-                let cb = u_plane[ci] as i32 - 128;
-                let cr = v_plane[ci] as i32 - 128;
-
-                let c = 298 * luma;
-                let r = ((c + 459 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let g = ((c - 55 * cb - 136 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let b = ((c + 541 * cb + 128) >> 8).clamp(0, 255) as u8;
-
-                let o = dst_row + dx * 4;
-                out[o] = r;
-                out[o + 1] = g;
-                out[o + 2] = b;
-                out[o + 3] = 255;
-            }
+        let src_aspect = sw as f64 / sh as f64;
+        let dst_aspect = dw as f64 / dh as f64;
+        let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+            let cw_f = sh as f64 * dst_aspect;
+            ((sw as f64 - cw_f) * 0.5, 0.0, cw_f, sh as f64)
         } else {
-            for dx in 0..dw {
-                let (x0, _, _) = x_luma[dx];
-                let luma = (frame.sample(y_plane, row_y0 + x0) >> 2) as i32 - 16;
-                let ci = row_c + x_chroma[dx];
-                let cb = (frame.sample(u_plane, ci) >> 2) as i32 - 128;
-                let cr = (frame.sample(v_plane, ci) >> 2) as i32 - 128;
+            let ch_f = sw as f64 / dst_aspect;
+            (0.0, (sh as f64 - ch_f) * 0.5, sw as f64, ch_f)
+        };
+        let max_x = sw - 1;
+        let max_y = sh - 1;
+        let max_cx = cw.saturating_sub(1);
+        let max_cy = ch.saturating_sub(1);
 
-                let c = 298 * luma;
-                let r = ((c + 459 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let g = ((c - 55 * cb - 136 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let b = ((c + 541 * cb + 128) >> 8).clamp(0, 255) as u8;
+        for dx in 0..dw {
+            let sx = (crop_x + (dx as f64 + 0.5) * crop_w / dw as f64 - 0.5).clamp(0.0, max_x as f64);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let fx = ((sx - x0 as f64) * 256.0) as i32;
+            self.x_luma.push((x0, x1, fx));
+            self.x_chroma.push((x0 >> 1).min(max_cx));
+        }
+        for dy in 0..dh {
+            let sy = (crop_y + (dy as f64 + 0.5) * crop_h / dh as f64 - 0.5).clamp(0.0, max_y as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(max_y);
+            let fy = ((sy - y0 as f64) * 256.0) as i32;
+            let cy = if yuv422 { y0.min(max_cy) } else { (y0 >> 1).min(max_cy) };
+            self.y_rows.push((y0 * sw, y1 * sw, fy, cy * cw));
+        }
+    }
 
-                let o = dst_row + dx * 4;
-                out[o] = r;
-                out[o + 1] = g;
-                out[o + 2] = b;
-                out[o + 3] = 255;
+    pub(crate) fn convert(&mut self, frame: &Frame, dst_w: u32, dst_h: u32, out: &mut [u8]) {
+        let (sw, sh) = (frame.width as usize, frame.height as usize);
+        let (dw, dh) = (dst_w as usize, dst_h as usize);
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 || out.len() < dw * dh * 4 {
+            return;
+        }
+        let cw = frame.chroma_width() as usize;
+        let ch = frame.chroma_height() as usize;
+        let yuv422 = matches!(frame.chroma_format, ChromaFormat::Yuv422);
+        let ten_bit = frame.bit_depth > 8;
+        self.prepare(sw, sh, dw, dh, cw, ch, yuv422);
+
+        let y_plane = &frame.y;
+        let u_plane = &frame.u;
+        let v_plane = &frame.v;
+
+        // bt.709 limited range integer matrix scaled by 256 for crisp hd video colors
+        for (dy, &(row_y0, row_y1, fy, row_c)) in self.y_rows.iter().enumerate() {
+            let dst_row = dy * dw * 4;
+            if !ten_bit {
+                let ify = 256 - fy;
+                for dx in 0..dw {
+                    let (x0, x1, fx) = self.x_luma[dx];
+                    let ifx = 256 - fx;
+                    let p00 = y_plane[row_y0 + x0] as i32;
+                    let p10 = y_plane[row_y0 + x1] as i32;
+                    let p01 = y_plane[row_y1 + x0] as i32;
+                    let p11 = y_plane[row_y1 + x1] as i32;
+                    let top = p00 * ifx + p10 * fx;
+                    let bot = p01 * ifx + p11 * fx;
+                    let luma = ((top * ify + bot * fy + 32768) >> 16) - 16;
+
+                    let ci = row_c + self.x_chroma[dx];
+                    let cb = u_plane[ci] as i32 - 128;
+                    let cr = v_plane[ci] as i32 - 128;
+
+                    let c = 298 * luma;
+                    let r = ((c + 459 * cr + 128) >> 8).clamp(0, 255) as u8;
+                    let g = ((c - 55 * cb - 136 * cr + 128) >> 8).clamp(0, 255) as u8;
+                    let b = ((c + 541 * cb + 128) >> 8).clamp(0, 255) as u8;
+
+                    let o = dst_row + dx * 4;
+                    out[o] = r;
+                    out[o + 1] = g;
+                    out[o + 2] = b;
+                    out[o + 3] = 255;
+                }
+            } else {
+                for dx in 0..dw {
+                    let (x0, _, _) = self.x_luma[dx];
+                    let luma = (frame.sample(y_plane, row_y0 + x0) >> 2) as i32 - 16;
+                    let ci = row_c + self.x_chroma[dx];
+                    let cb = (frame.sample(u_plane, ci) >> 2) as i32 - 128;
+                    let cr = (frame.sample(v_plane, ci) >> 2) as i32 - 128;
+
+                    let c = 298 * luma;
+                    let r = ((c + 459 * cr + 128) >> 8).clamp(0, 255) as u8;
+                    let g = ((c - 55 * cb - 136 * cr + 128) >> 8).clamp(0, 255) as u8;
+                    let b = ((c + 541 * cb + 128) >> 8).clamp(0, 255) as u8;
+
+                    let o = dst_row + dx * 4;
+                    out[o] = r;
+                    out[o + 1] = g;
+                    out[o + 2] = b;
+                    out[o + 3] = 255;
+                }
             }
         }
     }
+}
+
+// converts one decoded yuv420 or yuv422 frame into an opaque rgba buffer cropped from the middle
+#[cfg(test)]
+pub(crate) fn yuv_to_rgba_cover(frame: &Frame, dst_w: u32, dst_h: u32, out: &mut [u8]) {
+    YuvScaler::default().convert(frame, dst_w, dst_h, out);
 }
 
 // track defaults read from a youtube dash init segment before streaming media fragments
@@ -1140,7 +1212,7 @@ pub struct YoutubeVideoPlayer {
     visible: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     clock_ms: Arc<AtomicU64>,
-    latest: Arc<Mutex<Option<Vec<u8>>>>,
+    latest: Arc<Mutex<FrameSlot>>,
     latest_edges: Arc<Mutex<Option<VideoEdgeColors>>>,
     texture: Option<ImageId>,
 }
@@ -1152,7 +1224,7 @@ impl YoutubeVideoPlayer {
         let visible = Arc::new(AtomicBool::new(true));
         let paused = Arc::new(AtomicBool::new(false));
         let clock_ms = Arc::new(AtomicU64::new(0));
-        let latest: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(FrameSlot::default()));
         let latest_edges: Arc<Mutex<Option<VideoEdgeColors>>> = Arc::new(Mutex::new(None));
         let (stop_bg, vis_bg, paused_bg, clk_bg, frames, edges) = (
             stop.clone(),
@@ -1193,13 +1265,16 @@ impl YoutubeVideoPlayer {
     }
 
     pub fn upload(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Option<ImageId> {
-        let frame = self.latest.lock().ok().and_then(|mut s| s.take());
+        let frame = self.latest.lock().ok().and_then(|mut s| s.take_ready());
         if let Some(rgba) = frame {
             match self.texture {
                 Some(id) => {
                     renderer.update_image_premul(gpu, id, self.width, self.height, &rgba);
                 }
                 None => self.texture = Some(renderer.upload_image_premul(gpu, self.width, self.height, &rgba)),
+            }
+            if let Ok(mut s) = self.latest.lock() {
+                s.recycle(rgba);
             }
         }
         self.texture
@@ -1232,23 +1307,23 @@ fn run_yt_video(
     visible: &AtomicBool,
     paused: &AtomicBool,
     clock_ms: &AtomicU64,
-    frames: &Mutex<Option<Vec<u8>>>,
+    frames: &Mutex<FrameSlot>,
     edges: &Mutex<Option<VideoEdgeColors>>,
     wake: &Wake,
 ) {
     let (Some(init_r), Some(idx_r)) = (stream.init_range, stream.index_range) else { return };
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(20)).build() else { return };
+    let Some(http) = yt_http_client() else { return };
 
-    let Some(init_bytes) = rt.block_on(fetch_yt_range(&http, &stream, init_r.0, init_r.1)) else { return };
+    let Some(init_bytes) = rt.block_on(fetch_yt_range(http, &stream, init_r.0, init_r.1)) else { return };
     let Some(init) = parse_moov_init(&init_bytes) else { return };
-    let Some(idx_bytes) = rt.block_on(fetch_yt_range(&http, &stream, idx_r.0, idx_r.1)) else { return };
+    let Some(idx_bytes) = rt.block_on(fetch_yt_range(http, &stream, idx_r.0, idx_r.1)) else { return };
     let Some(segments) = parse_sidx(&idx_bytes, idx_r.1) else { return };
     let Ok(avcc_cfg) = parse_avcc_config(&init.avcc) else { return };
     let length_size = avcc_cfg.length_size;
 
     let make_decoder = || {
-        let mut dec = ThreadedDecoder::new(2);
+        let mut dec = OrderedDecoder::with_max_depth(H264_REORDER_DEPTH);
         for nal in &avcc_cfg.sps_nals {
             let _ = dec.decode_nal(nal);
         }
@@ -1258,17 +1333,26 @@ fn run_yt_video(
         dec
     };
 
-    let mut decoder = make_decoder();
+    let mut decoder: Option<OrderedDecoder> = Some(make_decoder());
     let mut pending: VecDeque<Frame> = VecDeque::new();
+    let mut scaler = YuvScaler::default();
     let mut buf = vec![0u8; (width * height * 4) as usize];
     let mut last_seg: Option<usize> = None;
-    let mut last_edge_sample: Option<std::time::Instant> = None;
+    let mut last_edge_sample: Option<Instant> = None;
+    let mut hidden_since: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
+            let since = *hidden_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= HIBERNATE_AFTER {
+                decoder = None;
+                pending.clear();
+                last_seg = None;
+            }
             std::thread::sleep(Duration::from_millis(120));
             continue;
         }
+        hidden_since = None;
         let now_secs = clock_ms.load(Ordering::Relaxed) as f64 / 1000.0;
         let seg_idx = match last_seg {
             Some(prev) if prev + 1 < segments.len() && (segments[prev + 1].pts_secs - now_secs).abs() < 2.2 => prev + 1,
@@ -1279,11 +1363,11 @@ fn run_yt_video(
             continue;
         };
         let jumped = last_seg.is_none_or(|p| seg_idx != p + 1);
-        if jumped {
-            decoder = make_decoder();
+        if jumped || decoder.is_none() {
+            decoder = Some(make_decoder());
             pending.clear();
         }
-        let Some(frag_bytes) = rt.block_on(fetch_yt_range(&http, &stream, seg.byte_start, seg.byte_end)) else {
+        let Some(frag_bytes) = rt.block_on(fetch_yt_range(http, &stream, seg.byte_start, seg.byte_end)) else {
             std::thread::sleep(Duration::from_millis(300));
             continue;
         };
@@ -1301,8 +1385,20 @@ fn run_yt_video(
                 return;
             }
             while !visible.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                let since = *hidden_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= HIBERNATE_AFTER {
+                    decoder = None;
+                    pending.clear();
+                    last_seg = None;
+                    seeked_away = true;
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(120));
             }
+            if seeked_away {
+                break;
+            }
+            hidden_since = None;
             let dt = if init.timescale > 0 && s.duration > 0 {
                 (s.duration as f64 / init.timescale as f64).clamp(0.01, 0.25)
             } else {
@@ -1311,9 +1407,11 @@ fn run_yt_video(
             let end = s.offset.saturating_add(s.size);
             if end <= frag_bytes.len() {
                 let nals = parse_avcc(&frag_bytes[s.offset..end], length_size);
-                for nal in &nals {
-                    if let Ok(decoded) = decoder.decode_nal(nal) {
-                        pending.extend(decoded);
+                if let Some(dec) = decoder.as_mut() {
+                    for nal in &nals {
+                        if let Ok(decoded) = dec.decode_nal(nal) {
+                            pending.extend(decoded);
+                        }
                     }
                 }
             }
@@ -1323,17 +1421,17 @@ fn run_yt_video(
                     seeked_away = true;
                     break;
                 }
-                // skip color conversion while fast-forwarding through a segment after a seek
+                // skip color conversion while fast forwarding through a segment after a seek
                 if pts + 0.12 >= live_secs {
-                    yuv_to_rgba_cover(&frame, width, height, &mut buf);
+                    scaler.convert(&frame, width, height, &mut buf);
                     if last_edge_sample.is_none_or(|t| t.elapsed() >= EDGE_SAMPLE_INTERVAL) {
-                        last_edge_sample = Some(std::time::Instant::now());
+                        last_edge_sample = Some(Instant::now());
                         if let Ok(mut slot) = edges.lock() {
                             *slot = Some(sample_edge_colors(&buf, width, height));
                         }
                     }
                     if let Ok(mut slot) = frames.lock() {
-                        *slot = Some(buf.clone());
+                        slot.publish(&mut buf);
                     }
                     wake();
                 }
@@ -1359,8 +1457,10 @@ fn run_yt_video(
                 break;
             }
         }
-        // once the video reaches its last segment, pause until the song loops or seeks
+        // once the video reaches its last segment, drop the decoder and wait until the song loops or seeks
         if !seeked_away && seg_idx + 1 >= segments.len() {
+            decoder = None;
+            pending.clear();
             while !stop.load(Ordering::Relaxed) {
                 let cur = clock_ms.load(Ordering::Relaxed) as f64 / 1000.0;
                 if cur + 2.0 < seg.pts_secs {
@@ -1494,5 +1594,24 @@ mod tests {
         assert!(edges.left[0] > 0.7 && edges.left[2] < 0.25);
         assert!(edges.right[2] > 0.75 && edges.right[0] < 0.25);
         assert!(edges.bottom[0] > 0.3 && edges.bottom[2] > 0.3);
+    }
+
+    #[test]
+    fn frame_slot_reuses_buffers_without_reallocating() {
+        let mut slot = FrameSlot::default();
+        let mut work = vec![1u8; 64];
+        let ptr_first = work.as_ptr();
+        slot.publish(&mut work);
+        let ptr_second = work.as_ptr();
+        assert_ne!(ptr_first, ptr_second);
+        let taken = slot.take_ready().expect("first frame ready");
+        assert_eq!(taken.as_ptr(), ptr_first);
+        slot.recycle(taken);
+        work.fill(2);
+        slot.publish(&mut work);
+        assert_eq!(work.as_ptr(), ptr_first);
+        let taken2 = slot.take_ready().expect("second frame ready");
+        assert_eq!(taken2.as_ptr(), ptr_second);
+        assert_eq!(taken2[0], 2);
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::backend::Wake;
 use crate::gfx::{Gpu, ImageId, Renderer};
-use crate::video::{self, PureH264Loop};
+use crate::video::{self, FrameSlot, PureH264Loop, YuvScaler};
 use mochy_core::youtube::models::SongItem;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -1072,10 +1072,11 @@ fn prune_cache(dir: &std::path::Path, keep: usize) {
 // the soft copy mirrored behind the player, 128px and blurred like the phone's 96px reflection, made fresh every frame so it moves as smoothly as the cover
 const BG_SIZE: u32 = 128;
 const BG_BLUR: usize = 4;
+const HIBERNATE_AFTER: Duration = Duration::from_secs(2);
 #[cfg(not(target_os = "android"))]
 const FFMPEG_FRAME_TIME: Duration = Duration::from_micros(41_667);
 
-// plays the looping video as premultiplied rgba in one reused gpu texture using our pure rust h.264 decoder, resting whenever nothing shows it
+// plays the looping video as premultiplied rgba in one reused gpu texture using our pure rust h.264 decoder
 pub struct CanvasPlayer {
     song_id: String,
     width: u32,
@@ -1083,8 +1084,8 @@ pub struct CanvasPlayer {
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     background: Arc<AtomicBool>,
-    latest: Arc<Mutex<Option<Vec<u8>>>>,
-    latest_bg: Arc<Mutex<Option<Vec<u8>>>>,
+    latest: Arc<Mutex<FrameSlot>>,
+    latest_bg: Arc<Mutex<FrameSlot>>,
     texture: Option<ImageId>,
     bg_texture: Option<ImageId>,
 }
@@ -1095,13 +1096,13 @@ impl CanvasPlayer {
         Self::start_sized(song_id, clip_path, side, side, wake)
     }
 
-    // any frame size, cropped from the middle like css object-fit cover, and the soft background copy is only made for square covers
+    // any frame size, cropped from the middle like css object fit cover, with soft background reflection for square covers
     pub fn start_sized(song_id: String, clip_path: PathBuf, width: u32, height: u32, wake: Wake) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(true));
         let background = Arc::new(AtomicBool::new(false));
-        let latest: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-        let latest_bg: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(FrameSlot::default()));
+        let latest_bg = Arc::new(Mutex::new(FrameSlot::default()));
         let (stop_bg, visible_bg, wants_bg, frames, bgs) = (stop.clone(), visible.clone(), background.clone(), latest.clone(), latest_bg.clone());
         let _ = std::thread::Builder::new().name("mochy-canvas".into()).spawn(move || {
             if let Some(mut decoder) = PureH264Loop::open(&clip_path) {
@@ -1118,19 +1119,19 @@ impl CanvasPlayer {
         &self.song_id
     }
 
-    // whether anything shows the canvas right now, the decoder rests while it's hidden
+    // whether anything shows the canvas right now, the decoder rests while hidden
     pub fn set_visible(&self, on: bool) {
         self.visible.store(on, Ordering::Relaxed);
     }
 
-    // whether the soft copy behind the player is wanted, no frame spends time on it while it's off
+    // whether the soft copy behind the player is wanted, no frame spends time on it while off
     pub fn set_background(&self, on: bool) {
         self.background.store(on, Ordering::Relaxed);
     }
 
-    // uploads any newly decoded frame into the single reused gpu texture
+    // uploads any newly decoded frame into the single reused gpu texture and recycles the cpu buffer
     pub fn upload(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Option<ImageId> {
-        let frame = self.latest.lock().ok().and_then(|mut s| s.take());
+        let frame = self.latest.lock().ok().and_then(|mut s| s.take_ready());
         if let Some(rgba) = frame {
             match self.texture {
                 Some(id) => {
@@ -1138,19 +1139,25 @@ impl CanvasPlayer {
                 }
                 None => self.texture = Some(renderer.upload_image_premul(gpu, self.width, self.height, &rgba)),
             }
+            if let Ok(mut s) = self.latest.lock() {
+                s.recycle(rgba);
+            }
         }
         self.texture
     }
 
-    // the soft copy for the background, uploaded the same way
+    // uploads the blurred background copy in place and recycles its buffer
     pub fn upload_bg(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Option<ImageId> {
-        let frame = self.latest_bg.lock().ok().and_then(|mut s| s.take());
+        let frame = self.latest_bg.lock().ok().and_then(|mut s| s.take_ready());
         if let Some(rgba) = frame {
             match self.bg_texture {
                 Some(id) => {
                     renderer.update_image_premul(gpu, id, BG_SIZE, BG_SIZE, &rgba);
                 }
                 None => self.bg_texture = Some(renderer.upload_image_premul(gpu, BG_SIZE, BG_SIZE, &rgba)),
+            }
+            if let Ok(mut s) = self.latest_bg.lock() {
+                s.recycle(rgba);
             }
         }
         self.bg_texture
@@ -1181,29 +1188,44 @@ fn run_pure_h264(
     stop: &AtomicBool,
     visible: &AtomicBool,
     wants_bg: &AtomicBool,
-    frames: &Mutex<Option<Vec<u8>>>,
-    bgs: &Mutex<Option<Vec<u8>>>,
+    frames: &Mutex<FrameSlot>,
+    bgs: &Mutex<FrameSlot>,
     wake: &Wake,
 ) {
     let square = width == height;
     let frame_time = decoder.frame_time();
+    let mut scaler = YuvScaler::default();
+    let mut blur = SoftBlur::new(BG_SIZE as usize);
     let mut buf = vec![0u8; (width * height * 4) as usize];
+    let mut bg_buf = if square { vec![0u8; (BG_SIZE * BG_SIZE * 4) as usize] } else { Vec::new() };
+    let mut bg_tick = 0u32;
+    let mut hidden_since: Option<Instant> = None;
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
+            let since = *hidden_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= HIBERNATE_AFTER {
+                decoder.hibernate();
+            }
             std::thread::sleep(Duration::from_millis(120));
             due = Instant::now();
             continue;
         }
+        hidden_since = None;
         let Some(frame) = decoder.next_frame() else { break };
-        video::yuv_to_rgba_cover(&frame, width, height, &mut buf);
+        scaler.convert(&frame, width, height, &mut buf);
         if square && wants_bg.load(Ordering::Relaxed) {
-            if let Ok(mut slot) = bgs.lock() {
-                *slot = Some(soft_copy(&buf, width, height));
+            // blurred reflection moves smoothly at half video rate while halving blur cpu cost
+            if bg_tick.is_multiple_of(2) {
+                blur.render(&buf, width, height, &mut bg_buf);
+                if let Ok(mut slot) = bgs.lock() {
+                    slot.publish(&mut bg_buf);
+                }
             }
+            bg_tick = bg_tick.wrapping_add(1);
         }
         if let Ok(mut slot) = frames.lock() {
-            *slot = Some(buf.clone());
+            slot.publish(&mut buf);
         }
         wake();
         due += frame_time;
@@ -1225,8 +1247,8 @@ fn run_ffmpeg_pipe(
     stop: &AtomicBool,
     visible: &AtomicBool,
     wants_bg: &AtomicBool,
-    frames: &Mutex<Option<Vec<u8>>>,
-    bgs: &Mutex<Option<Vec<u8>>>,
+    frames: &Mutex<FrameSlot>,
+    bgs: &Mutex<FrameSlot>,
     wake: &Wake,
 ) {
     use std::io::Read;
@@ -1248,7 +1270,10 @@ fn run_ffmpeg_pipe(
         return;
     };
     let square = width == height;
+    let mut blur = SoftBlur::new(BG_SIZE as usize);
     let mut buf = vec![0u8; (width * height * 4) as usize];
+    let mut bg_buf = if square { vec![0u8; (BG_SIZE * BG_SIZE * 4) as usize] } else { Vec::new() };
+    let mut bg_tick = 0u32;
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
@@ -1260,12 +1285,16 @@ fn run_ffmpeg_pipe(
             break;
         }
         if square && wants_bg.load(Ordering::Relaxed) {
-            if let Ok(mut slot) = bgs.lock() {
-                *slot = Some(soft_copy(&buf, width, height));
+            if bg_tick.is_multiple_of(2) {
+                blur.render(&buf, width, height, &mut bg_buf);
+                if let Ok(mut slot) = bgs.lock() {
+                    slot.publish(&mut bg_buf);
+                }
             }
+            bg_tick = bg_tick.wrapping_add(1);
         }
         if let Ok(mut slot) = frames.lock() {
-            *slot = Some(buf.clone());
+            slot.publish(&mut buf);
         }
         wake();
         due += FFMPEG_FRAME_TIME;
@@ -1280,49 +1309,84 @@ fn run_ffmpeg_pipe(
     let _ = child.wait();
 }
 
-// shrinks any decoded cover frame to 128px and box blurs it twice for the soft reflection behind the player
-pub(crate) fn soft_copy(frame: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let n = BG_SIZE as usize;
-    let (w, h) = (width as usize, height as usize);
-    let mut small = vec![0f32; n * n * 3];
-    for y in 0..n {
-        let sy0 = y * h / n;
-        let sy1 = ((y + 1) * h / n).max(sy0 + 1).min(h);
-        for x in 0..n {
-            let sx0 = x * w / n;
-            let sx1 = ((x + 1) * w / n).max(sx0 + 1).min(w);
-            let mut sum = [0u32; 3];
-            let mut count = 0u32;
-            for sy in sy0..sy1 {
-                let row = sy * w * 4;
-                for sx in sx0..sx1 {
-                    let p = row + sx * 4;
-                    sum[0] += frame[p] as u32;
-                    sum[1] += frame[p + 1] as u32;
-                    sum[2] += frame[p + 2] as u32;
-                    count += 1;
-                }
-            }
-            let k = count.max(1) as f32;
-            let o = (y * n + x) * 3;
-            small[o] = sum[0] as f32 / k;
-            small[o + 1] = sum[1] as f32 / k;
-            small[o + 2] = sum[2] as f32 / k;
-        }
-    }
-    for _ in 0..2 {
-        small = box_blur(&small, n, BG_BLUR);
-    }
-    small.chunks(3).flat_map(|c| [c[0] as u8, c[1] as u8, c[2] as u8, 255]).collect()
+// reusable scratch buffers for downsampling and box blurring animated covers with zero per frame heap allocations
+struct SoftBlur {
+    n: usize,
+    a: Vec<f32>,
+    b: Vec<f32>,
+    tmp: Vec<f32>,
 }
 
-// one horizontal and one vertical box pass clamped at the edges, a running sum keeps the cost the same whatever the radius
-fn box_blur(src: &[f32], n: usize, r: usize) -> Vec<f32> {
-    let mut tmp = vec![0f32; src.len()];
-    let mut out = vec![0f32; src.len()];
+impl SoftBlur {
+    fn new(n: usize) -> Self {
+        let len = n * n * 3;
+        Self { n, a: vec![0.0; len], b: vec![0.0; len], tmp: vec![0.0; len] }
+    }
+
+    fn render(&mut self, frame: &[u8], width: u32, height: u32, out_rgba: &mut [u8]) {
+        let n = self.n;
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 || out_rgba.len() < n * n * 4 {
+            return;
+        }
+        // stride sample large covers since two box blurs erase fine subpixel detail anyway
+        let step_x = (w / n / 2).max(1);
+        let step_y = (h / n / 2).max(1);
+        for y in 0..n {
+            let sy0 = y * h / n;
+            let sy1 = ((y + 1) * h / n).max(sy0 + 1).min(h);
+            for x in 0..n {
+                let sx0 = x * w / n;
+                let sx1 = ((x + 1) * w / n).max(sx0 + 1).min(w);
+                let mut sum = [0u32; 3];
+                let mut count = 0u32;
+                let mut sy = sy0;
+                while sy < sy1 {
+                    let row = sy * w * 4;
+                    let mut sx = sx0;
+                    while sx < sx1 {
+                        let p = row + sx * 4;
+                        sum[0] += frame[p] as u32;
+                        sum[1] += frame[p + 1] as u32;
+                        sum[2] += frame[p + 2] as u32;
+                        count += 1;
+                        sx += step_x;
+                    }
+                    sy += step_y;
+                }
+                let k = count.max(1) as f32;
+                let o = (y * n + x) * 3;
+                self.a[o] = sum[0] as f32 / k;
+                self.a[o + 1] = sum[1] as f32 / k;
+                self.a[o + 2] = sum[2] as f32 / k;
+            }
+        }
+        box_blur_into(&self.a, &mut self.tmp, &mut self.b, n, BG_BLUR);
+        box_blur_into(&self.b, &mut self.tmp, &mut self.a, n, BG_BLUR);
+        for (i, c) in self.a.chunks_exact(3).enumerate() {
+            let o = i * 4;
+            out_rgba[o] = c[0] as u8;
+            out_rgba[o + 1] = c[1] as u8;
+            out_rgba[o + 2] = c[2] as u8;
+            out_rgba[o + 3] = 255;
+        }
+    }
+}
+
+// shrinks any decoded cover frame to 128px and box blurs it twice for the soft reflection behind the player
+#[allow(dead_code)]
+pub(crate) fn soft_copy(frame: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut blur = SoftBlur::new(BG_SIZE as usize);
+    let mut out = vec![0u8; (BG_SIZE * BG_SIZE * 4) as usize];
+    blur.render(frame, width, height, &mut out);
+    out
+}
+
+// one horizontal and one vertical box pass clamped at the edges using caller owned buffers
+fn box_blur_into(src: &[f32], tmp: &mut [f32], out: &mut [f32], n: usize, r: usize) {
     let span = (2 * r + 1) as f32;
     for pass in 0..2 {
-        let (from, to) = if pass == 0 { (src, &mut tmp) } else { (&tmp[..], &mut out) };
+        let (from, to): (&[f32], &mut [f32]) = if pass == 0 { (src, tmp) } else { (&*tmp, out) };
         let at = |a: usize, b: usize| if pass == 0 { (a * n + b) * 3 } else { (b * n + a) * 3 };
         for a in 0..n {
             let mut sum = [0f32; 3];
@@ -1342,6 +1406,13 @@ fn box_blur(src: &[f32], n: usize, r: usize) -> Vec<f32> {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn box_blur(src: &[f32], n: usize, r: usize) -> Vec<f32> {
+    let mut tmp = vec![0f32; src.len()];
+    let mut out = vec![0f32; src.len()];
+    box_blur_into(src, &mut tmp, &mut out, n, r);
     out
 }
 
