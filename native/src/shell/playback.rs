@@ -1,7 +1,7 @@
 // what's playing and what's next, picking a song, youtube's radio behind it, endless autoplay, the next song fetched early for gapless and crossfade, and what to do when a song won't play
 
 use super::alert::{Alert, AlertAction};
-use super::settings_prefs::{animated_covers_enabled, autoplay_enabled, crossfade_secs, high_quality_stream, pref_bool, pref_f32};
+use super::settings_prefs::{animated_covers_enabled, autoplay_enabled, canvas_high_quality, crossfade_secs, high_quality_stream, pref_bool, pref_f32, yt_video_enabled};
 use super::{LyricsState, Shell};
 use crate::backend::Playable;
 use mochy_core::youtube::models::{NextResult, SongItem, YTItem};
@@ -201,9 +201,15 @@ impl Shell {
     fn begin_song(&mut self, song: SongItem) {
         self.canvas_image = None;
         self.canvas_bg = None;
+        self.yt_video_image = None;
+        self.yt_ambient.reset();
         self.backend.lyrics(song.clone(), crate::backend::LyricsPick::Usual);
+        let hq = canvas_high_quality(&self.settings);
         if animated_covers_enabled(&self.settings) {
-            self.backend.canvas(song.clone());
+            self.backend.canvas(song.clone(), hq);
+        }
+        if yt_video_enabled(&self.settings) {
+            self.backend.video_stream(song.clone(), hq);
         }
         self.backend.record_play(song.clone());
         self.lyrics = LyricsState::Finding;

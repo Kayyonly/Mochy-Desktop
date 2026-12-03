@@ -3,9 +3,9 @@
 use super::devices;
 use super::settings_integrations::{self, IntegrationsUi};
 use super::settings_prefs::{
-    animated_covers_enabled, animations_enabled, autoplay_enabled, blur_enabled, build_eq_settings, canvas_background_enabled,
-    element_blur_enabled, eq_gains, high_bloom_enabled, pref_bool, pref_f32, pref_str, romanize_enabled,
-    search_matches, set_eq_gains, set_pref, Category, EQ_LABELS, EQ_PRESETS,
+    animated_covers_enabled, animations_enabled, autoplay_enabled, blur_enabled, blur_quality, build_eq_settings, canvas_background_enabled,
+    canvas_high_quality, element_blur_enabled, eq_gains, high_bloom_enabled, pref_bool, pref_f32, pref_str, romanize_enabled,
+    search_matches, set_eq_gains, set_pref, yt_video_enabled, Category, EQ_LABELS, EQ_PRESETS,
 };
 use super::transition_picture;
 use super::Shell;
@@ -806,6 +806,10 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
     let (r_blur, f_blur) = toggle_row(ui, id("np-ly-blur"), Some("expand"), "Distance blur", shell.settings.lyrics_blur);
     let (r_bloom, f_bloom) = toggle_row(ui, id("np-ly-bloom"), Some("sparkles"), "High quality bloom", high_bloom);
     let (r_cov, f_cov) = toggle_row(ui, id("np-anim-cov"), Some("album"), "Apple Music animated covers", anim_covers);
+    let hq_cov = pref_bool(&shell.settings, &["nowPlaying", "canvasBestQuality"], true);
+    let (r_hq, f_hq) = toggle_row(ui, id("np-anim-hq"), Some("expand"), "High quality animated covers", hq_cov);
+    let yt_vid = pref_bool(&shell.settings, &["nowPlaying", "ytVideoBackground"], false);
+    let (r_yt, f_yt) = toggle_row(ui, id("np-yt-vid"), Some("play"), "YouTube video background", yt_vid);
     let canvas_bg = canvas_background_enabled(&shell.settings);
     let (r_cbg, f_cbg) = toggle_row(ui, id("np-canvas-bg"), Some("sparkles"), "Show it behind the player too", canvas_bg);
     if f_cbg {
@@ -832,11 +836,34 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
     if f_cov {
         set_pref(&mut shell.settings, &["nowPlaying", "animatedCovers"], json!(!anim_covers));
         *dirty = true;
-        // turned on mid-song, the cover starts moving now instead of on the next song
-        if animated_covers_enabled(&shell.settings) {
-            if let Some(song) = shell.current.clone() {
-                shell.backend.canvas(song);
+    }
+    if f_hq {
+        set_pref(&mut shell.settings, &["nowPlaying", "canvasBestQuality"], json!(!hq_cov));
+        *dirty = true;
+    }
+    if f_yt {
+        set_pref(&mut shell.settings, &["nowPlaying", "ytVideoBackground"], json!(!yt_vid));
+        *dirty = true;
+    }
+    if (f_cov || f_hq) && animated_covers_enabled(&shell.settings) {
+        let hq = canvas_high_quality(&shell.settings);
+        if let Some(song) = shell.current.clone() {
+            shell.backend.canvas(song, hq);
+        }
+        if let Some((aid, url)) = shell.artist.as_ref().and_then(|a| Some((a.id.clone(), a.video()?.to_string()))) {
+            shell.backend.artist_clip(&aid, &url, hq);
+        }
+        if let Some(page) = shell.route.as_ref() {
+            if let Some(Ok(col_data)) = &page.loaded {
+                let key = format!("{:?}", page.opened.id);
+                let is_album = matches!(page.opened.id, crate::backend::CollectionId::Album(_));
+                shell.backend.collection_canvas(key, col_data.title.clone(), col_data.subtitle.clone(), is_album, col_data.songs.first().cloned(), hq);
             }
+        }
+    }
+    if (f_yt || f_hq) && yt_video_enabled(&shell.settings) {
+        if let Some(song) = shell.current.clone() {
+            shell.backend.video_stream(song, canvas_high_quality(&shell.settings));
         }
     }
 
@@ -846,7 +873,16 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         .child(section_title("Lyrics"))
         .child(card_group().child(r_size).child(row_divider()).child(r_rom).child(row_divider()).child(r_blur).child(row_divider()).child(r_bloom))
         .child(section_title("Artwork"))
-        .child(card_group().child(r_cov).child_if(anim_covers, row_divider).child_if(anim_covers, || r_cbg))
+        .child(
+            card_group()
+                .child(r_cov)
+                .child_if(anim_covers, row_divider)
+                .child_if(anim_covers, || r_hq)
+                .child(row_divider())
+                .child(r_yt)
+                .child_if(anim_covers || yt_vid, row_divider)
+                .child_if(anim_covers || yt_vid, || r_cbg),
+        )
 }
 
 // app behaviour

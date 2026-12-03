@@ -101,9 +101,11 @@ pub enum Reply {
     Moods(Result<Vec<MoodSection>, String>),
     Category { browse_id: String, result: Result<Vec<YTItem>, String> },
     Artist { id: String, result: Result<ArtistData, String> },
+    ArtistEditorial { id: String, apple: Option<crate::canvas::ArtistEditorial> },
     Profiles(ProfileNews),
     Modules(Vec<Module>),
     ArtistClip { id: String, clip: Option<PathBuf> },
+    VideoStream { song_id: String, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
 }
 
 // what came back from the profile list, either the list after a change, a passcode check, or a problem
@@ -195,11 +197,11 @@ pub enum LinkReply {
 
 enum Request {
     Home,
-    Image { key: String, url: String, width: u32, height: u32, blur: f32 },
+    Image { key: String, url: String, width: u32, height: u32, blur: f32, fit: bool },
     Lyrics(SongItem, LyricsPick),
     LyricsScan(SongItem),
-    Canvas(SongItem),
-    CollectionCanvas { key: String, title: String, artist: String, first_song: Option<SongItem> },
+    Canvas { song: SongItem, high_quality: bool },
+    CollectionCanvas { key: String, title: String, artist: String, is_album: bool, first_song: Option<SongItem>, high_quality: bool },
     Stream { song: SongItem, high_quality: bool, fresh: bool },
     Next(String),
     More { seed: String, continuation: Option<String> },
@@ -244,12 +246,14 @@ enum Request {
     Moods,
     Category { browse_id: String, params: Option<String> },
     Artist(String),
+    ArtistEditorial { id: String, name: String },
     Profile(ProfileEdit),
     Modules,
     ModuleAdd(String),
     ModuleSave(Module),
     ModuleRemove(String),
-    ArtistClip { id: String, url: String },
+    ArtistClip { id: String, url: String, high_quality: bool },
+    VideoStream { song: SongItem, high_quality: bool },
     DownloadUpdate(Release),
 }
 
@@ -359,8 +363,8 @@ impl Backend {
                         tokio::spawn(async move {
                             let reply = match request {
                                 Request::Home => Some(Reply::Home(innertube.home(None).await)),
-                                Request::Image { key, url, width, height, blur } => {
-                                    Some(Reply::Image { key, pixels: fetch_image(&innertube, url, width, height, blur).await })
+                                Request::Image { key, url, width, height, blur, fit } => {
+                                    Some(Reply::Image { key, pixels: fetch_image(&innertube, url, width, height, blur, fit).await })
                                 }
                                 Request::Lyrics(song, pick) => {
                                     let song_id = song.id.clone();
@@ -407,12 +411,12 @@ impl Backend {
                                     let all = lyrics.all_candidates(LyricsQuery::from_song(&song, None, None), &providers).await;
                                     Some(Reply::LyricsScan { song_id, found: all.iter().map(|c| (c.provider, c.lyrics.sync_raw)).collect() })
                                 }
-                                Request::Canvas(song) => {
-                                    let clip = crate::canvas::song_clip(&innertube.http, &song).await;
+                                Request::Canvas { song, high_quality } => {
+                                    let clip = crate::canvas::song_clip(&innertube.http, &song, high_quality).await;
                                     Some(Reply::Canvas { song_id: song.id, clip })
                                 }
-                                Request::CollectionCanvas { key, title, artist, first_song } => {
-                                    let clip = crate::canvas::collection_clip(&innertube.http, &key, &title, &artist, first_song.as_ref()).await;
+                                Request::CollectionCanvas { key, title, artist, is_album, first_song, high_quality } => {
+                                    let clip = crate::canvas::collection_clip(&innertube.http, &key, &title, &artist, is_album, first_song.as_ref(), high_quality).await;
                                     Some(Reply::CollectionCanvas { key, clip })
                                 }
                                 Request::Stream { song, high_quality, fresh } => {
@@ -751,16 +755,51 @@ impl Backend {
                                 Request::Artist(id) => {
                                     let result = match innertube.artist(&id).await {
                                         Ok(page) => {
-                                            let apple = crate::canvas::lookup_artist_editorial(&innertube.http, &page.artist.title).await;
-                                            Ok(ArtistData { page, apple })
+                                            // publish apple music editorial immediately for logo, still and bio before any fallback video lookup
+                                            let http = innertube.http.clone();
+                                            let artist_name = page.artist.title.clone();
+                                            let top_songs = crate::pages::artist::artist_songs(&page);
+                                            let out = outgoing.clone();
+                                            let wk = wake.clone();
+                                            let aid = id.clone();
+                                            tokio::spawn(async move {
+                                                let mut apple = crate::canvas::lookup_artist_editorial(&http, &artist_name).await;
+                                                if apple.is_some() && out.send(Reply::ArtistEditorial { id: aid.clone(), apple: apple.clone() }).is_ok() {
+                                                    wk();
+                                                }
+                                                let has_video = apple.as_ref().and_then(|a| a.preferred_video()).is_some();
+                                                if !has_video {
+                                                    if let Some(fb) = crate::canvas::lookup_artist_fallback_video(&http, &artist_name, &top_songs).await {
+                                                        apple.get_or_insert_with(Default::default).video = Some(fb);
+                                                        if out.send(Reply::ArtistEditorial { id: aid, apple }).is_ok() {
+                                                            wk();
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            Ok(ArtistData { page, apple: None })
                                         }
                                         Err(_) => Err("Couldn't open this artist. Check your connection and try again.".to_string()),
                                     };
                                     Some(Reply::Artist { id, result })
                                 }
-                                Request::ArtistClip { id, url } => {
-                                    let clip = crate::canvas::save_clip(&innertube.http, format!("artist_{id}"), url, 540, 20).await;
+                                Request::ArtistEditorial { id, name } => {
+                                    let apple = crate::canvas::lookup_artist_editorial(&innertube.http, &name).await;
+                                    apple.map(|a| Reply::ArtistEditorial { id, apple: Some(a) })
+                                }
+                                Request::ArtistClip { id, url, high_quality } => {
+                                    let tier = if high_quality { "hq" } else { "lq" };
+                                    let side = if high_quality { 1080 } else { 540 };
+                                    let clip = crate::canvas::save_clip(&innertube.http, format!("{tier}_artist_{id}"), url, side, 28).await;
                                     Some(Reply::ArtistClip { id, clip })
+                                }
+                                Request::VideoStream { song, high_quality } => {
+                                    let song_id = song.id.clone();
+                                    let stream = match innertube.find_music_video_id(&song).await {
+                                        Some(vid) => innertube.video_stream(&vid, high_quality).await.ok(),
+                                        None => None,
+                                    };
+                                    Some(Reply::VideoStream { song_id, stream })
                                 }
                                 Request::Modules => Some(Reply::Modules(mods.read().await.clone())),
                                 Request::ModuleAdd(link) => match modules::fetch(&innertube.http, &link).await {
@@ -847,9 +886,9 @@ impl Backend {
         let _ = self.requests.send(Request::Home);
     }
 
-    // blur softens it after scaling, for backdrops built from a tiny copy
-    pub fn image(&self, key: String, url: String, width: u32, height: u32, blur: f32) {
-        let _ = self.requests.send(Request::Image { key, url, width, height, blur });
+    // blur softens it after scaling, fit preserves full aspect without cropping for transparent wordmarks
+    pub fn image(&self, key: String, url: String, width: u32, height: u32, blur: f32, fit: bool) {
+        let _ = self.requests.send(Request::Image { key, url, width, height, blur, fit });
     }
 
     pub fn lyrics(&self, song: SongItem, pick: LyricsPick) {
@@ -861,12 +900,12 @@ impl Backend {
         let _ = self.requests.send(Request::LyricsScan(song));
     }
 
-    pub fn canvas(&self, song: SongItem) {
-        let _ = self.requests.send(Request::Canvas(song));
+    pub fn canvas(&self, song: SongItem, high_quality: bool) {
+        let _ = self.requests.send(Request::Canvas { song, high_quality });
     }
 
-    pub fn collection_canvas(&self, key: String, title: String, artist: String, first_song: Option<SongItem>) {
-        let _ = self.requests.send(Request::CollectionCanvas { key, title, artist, first_song });
+    pub fn collection_canvas(&self, key: String, title: String, artist: String, is_album: bool, first_song: Option<SongItem>, high_quality: bool) {
+        let _ = self.requests.send(Request::CollectionCanvas { key, title, artist, is_album, first_song, high_quality });
     }
 
     // fresh skips the link youtube gave last time, for a retry after it stopped working
@@ -1057,8 +1096,16 @@ impl Backend {
         let _ = self.requests.send(Request::Artist(id.to_string()));
     }
 
-    pub fn artist_clip(&self, id: &str, url: &str) {
-        let _ = self.requests.send(Request::ArtistClip { id: id.to_string(), url: url.to_string() });
+    pub fn artist_editorial(&self, id: &str, name: &str) {
+        let _ = self.requests.send(Request::ArtistEditorial { id: id.to_string(), name: name.to_string() });
+    }
+
+    pub fn artist_clip(&self, id: &str, url: &str, high_quality: bool) {
+        let _ = self.requests.send(Request::ArtistClip { id: id.to_string(), url: url.to_string(), high_quality });
+    }
+
+    pub fn video_stream(&self, song: SongItem, high_quality: bool) {
+        let _ = self.requests.send(Request::VideoStream { song, high_quality });
     }
 
     pub fn profile(&self, edit: ProfileEdit) {
@@ -1443,11 +1490,11 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
     }
 }
 
-async fn fetch_image(innertube: &InnerTube, url: String, width: u32, height: u32, blur: f32) -> Option<Pixels> {
+async fn fetch_image(innertube: &InnerTube, url: String, width: u32, height: u32, blur: f32, fit: bool) -> Option<Pixels> {
     if let Some(path) = local_image_path(&url) {
         return tokio::task::spawn_blocking(move || {
             let bytes = std::fs::read(&path).ok()?;
-            cover_pixels(&bytes, width, height, blur, false)
+            cover_pixels(&bytes, width, height, blur, false, fit)
         })
         .await
         .ok()?;
@@ -1459,7 +1506,7 @@ async fn fetch_image(innertube: &InnerTube, url: String, width: u32, height: u32
         None if url.contains("/maxresdefault.jpg") => fetch_bytes(innertube, &url.replace("/maxresdefault.jpg", "/hqdefault.jpg")).await?,
         None => return None,
     };
-    tokio::task::spawn_blocking(move || cover_pixels(&bytes, width, height, blur, is_ytimg)).await.ok()?
+    tokio::task::spawn_blocking(move || cover_pixels(&bytes, width, height, blur, is_ytimg && !fit, fit)).await.ok()?
 }
 
 // recognizes picked cover files on disk (plain paths or file uris) without touching network urls
@@ -1480,20 +1527,24 @@ async fn fetch_bytes(innertube: &InnerTube, url: &str) -> Option<Vec<u8>> {
     Some(response.bytes().await.ok()?.to_vec())
 }
 
-// decoded, cropped from the middle to the box's shape (css object-fit cover), analysed and premultiplied off the main thread
-fn cover_pixels(bytes: &[u8], width: u32, height: u32, blur: f32, trim: bool) -> Option<Pixels> {
+// decoded, cropped to fill covers or aspect fitted for transparent wordmarks, analysed and premultiplied off the main thread
+fn cover_pixels(bytes: &[u8], width: u32, height: u32, blur: f32, trim: bool, fit: bool) -> Option<Pixels> {
     let decoded = image::load_from_memory(bytes).ok()?;
     let image = if trim { trim_letterbox(decoded) } else { decoded };
-    let mut filled = image.resize_to_fill(width.max(1), height.max(1), image::imageops::FilterType::CatmullRom).to_rgba8();
+    let mut filled = if fit {
+        image.resize(width.max(1), height.max(1), image::imageops::FilterType::Lanczos3).to_rgba8()
+    } else {
+        image.resize_to_fill(width.max(1), height.max(1), image::imageops::FilterType::CatmullRom).to_rgba8()
+    };
     if blur > 0.0 {
         filled = image::imageops::blur(&filled, blur);
     }
     let (w, h) = (filled.width(), filled.height());
     let mut rgba = filled.into_raw();
     let sharp = blur <= 0.0;
-    let grid = crate::images::compute_grid(w, h, &rgba);
-    let glare = sharp.then(|| crate::images::compute_glare(w, h, &rgba));
-    let theme = (sharp && w == h).then(|| crate::images::compute_theme_rgb(w, h, &rgba));
+    let grid = if fit { Vec::new() } else { crate::images::compute_grid(w, h, &rgba) };
+    let glare = (sharp && !fit).then(|| crate::images::compute_glare(w, h, &rgba));
+    let theme = (sharp && !fit && w == h).then(|| crate::images::compute_theme_rgb(w, h, &rgba));
     // premultiply in place on this worker thread so the main thread only calls write_texture
     for p in rgba.chunks_exact_mut(4) {
         let a = p[3] as u32;
@@ -1561,8 +1612,10 @@ mod tests {
         let out = image::load_from_memory(&bytes).unwrap();
         assert_eq!((out.width(), out.height()), (720, 720));
 
-        let px = cover_pixels(&bytes, 160, 160, 0.0, false).unwrap();
+        let px = cover_pixels(&bytes, 160, 160, 0.0, false, false).unwrap();
         assert_eq!((px.width, px.height), (160, 160));
+        let fit_px = cover_pixels(&bytes, 160, 160, 0.0, false, true).unwrap();
+        assert_eq!((fit_px.width, fit_px.height), (160, 160));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

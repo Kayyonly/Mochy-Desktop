@@ -38,10 +38,11 @@ struct CacheKey {
     url_hash: u64,
 }
 
-// a cover as drawn, the 48 pixel soft one the player warps, or the small blurred one the hero fades over itself
+// a cover as drawn, a fit transparent graphic like an artist wordmark, the 48 pixel soft one, or the small blurred hero haze
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Copy {
     Sharp,
+    Fit,
     Soft,
     Haze,
 }
@@ -50,6 +51,7 @@ impl Copy {
     fn tag(self) -> &'static str {
         match self {
             Copy::Sharp => "",
+            Copy::Fit => "f",
             Copy::Soft => "s",
             Copy::Haze => "h",
         }
@@ -57,10 +59,14 @@ impl Copy {
 
     fn blur(self) -> f32 {
         match self {
-            Copy::Sharp => 0.0,
+            Copy::Sharp | Copy::Fit => 0.0,
             Copy::Soft => SOFT_BLUR,
             Copy::Haze => HAZE_BLUR,
         }
+    }
+
+    fn fit(self) -> bool {
+        matches!(self, Copy::Fit)
     }
 }
 
@@ -83,7 +89,7 @@ fn cache_key(pw: u32, ph: u32, kind: Copy, url: &str) -> CacheKey {
 
 enum Slot {
     Loading,
-    Ready { id: ImageId, used: u64 },
+    Ready { id: ImageId, width: u32, height: u32, used: u64 },
     Failed,
 }
 
@@ -106,7 +112,17 @@ impl Images {
             return None;
         }
         let px = |v: f32| ((v * scale / PIXEL_STEP).ceil() * PIXEL_STEP) as u32;
-        self.lookup(backend, url, px(w), px(h), Copy::Sharp)
+        self.lookup(backend, url, px(w), px(h), Copy::Sharp).map(|(id, _, _)| id)
+    }
+
+    // aspect preserving transparent graphic such as an apple music artist wordmark, never cropped, returning its texture and true aspect ratio
+    pub fn get_fit(&mut self, backend: &Backend, url: &str, max_w: f32, max_h: f32, scale: f32) -> Option<(ImageId, f32)> {
+        if url.is_empty() {
+            return None;
+        }
+        let pw = (max_w * scale).round().max(1.0) as u32;
+        let ph = (max_h * scale).round().max(1.0) as u32;
+        self.lookup(backend, url, pw, ph, Copy::Fit).map(|(id, w, h)| (id, w as f32 / h.max(1) as f32))
     }
 
     // the cover at 48 pixels and softened, for backdrops that stretch it over the whole screen
@@ -114,7 +130,7 @@ impl Images {
         if url.is_empty() {
             return None;
         }
-        self.lookup(backend, url, SOFT_PX, SOFT_PX, Copy::Soft)
+        self.lookup(backend, url, SOFT_PX, SOFT_PX, Copy::Soft).map(|(id, _, _)| id)
     }
 
     // the cover small and blurred at 16 by 9, for the hero to fade over itself where it softens
@@ -122,20 +138,21 @@ impl Images {
         if url.is_empty() {
             return None;
         }
-        self.lookup(backend, url, HAZE_W, HAZE_H, Copy::Haze)
+        self.lookup(backend, url, HAZE_W, HAZE_H, Copy::Haze).map(|(id, _, _)| id)
     }
 
-    fn lookup(&mut self, backend: &Backend, url: &str, pw: u32, ph: u32, kind: Copy) -> Option<ImageId> {
+    fn lookup(&mut self, backend: &Backend, url: &str, pw: u32, ph: u32, kind: Copy) -> Option<(ImageId, u32, u32)> {
         let key = cache_key(pw, ph, kind, url);
         match self.slots.get_mut(&key) {
-            Some(Slot::Ready { id, used }) => {
+            Some(Slot::Ready { id, width, height, used }) => {
                 *used = self.frame;
-                Some(*id)
+                Some((*id, *width, *height))
             }
             Some(_) => None,
             None => {
                 self.slots.insert(key, Slot::Loading);
-                backend.image(format!("{}{pw}x{ph} {url}", kind.tag()), sized_cover(url, pw.max(ph).max(96)), pw, ph, kind.blur());
+                let fetch_url = if kind.fit() { url.to_string() } else { sized_cover(url, pw.max(ph).max(96)) };
+                backend.image(format!("{}{pw}x{ph} {url}", kind.tag()), fetch_url, pw, ph, kind.blur(), kind.fit());
                 None
             }
         }
@@ -162,9 +179,10 @@ impl Images {
 
     pub fn accept(&mut self, gpu: &Gpu, renderer: &mut Renderer, key: String, pixels: Option<Pixels>) {
         let Some((dims, url)) = key.split_once(' ') else { return };
-        let (kind, dims) = match (dims.strip_prefix('s'), dims.strip_prefix('h')) {
-            (Some(rest), _) => (Copy::Soft, rest),
-            (_, Some(rest)) => (Copy::Haze, rest),
+        let (kind, dims) = match (dims.strip_prefix('s'), dims.strip_prefix('h'), dims.strip_prefix('f')) {
+            (Some(rest), _, _) => (Copy::Soft, rest),
+            (_, Some(rest), _) => (Copy::Haze, rest),
+            (_, _, Some(rest)) => (Copy::Fit, rest),
             _ => (Copy::Sharp, dims),
         };
         let Some((w, h)) = dims.split_once('x') else { return };
@@ -172,14 +190,16 @@ impl Images {
         let cache = cache_key(pw, ph, kind, url);
         let slot = match pixels {
             Some(p) => {
-                self.grids.entry(cache.url_hash).or_insert(p.grid);
+                if !p.grid.is_empty() {
+                    self.grids.entry(cache.url_hash).or_insert(p.grid);
+                }
                 if let Some(g) = p.glare {
                     self.glares.entry(cache.url_hash).or_insert(g);
                 }
                 if let Some([r, g, b]) = p.theme {
                     self.themes.entry(cache.url_hash).or_insert_with(|| Color::rgba(r, g, b, 1.0));
                 }
-                Slot::Ready { id: renderer.upload_image_premul(gpu, p.width, p.height, &p.rgba), used: self.frame }
+                Slot::Ready { id: renderer.upload_image_premul(gpu, p.width, p.height, &p.rgba), width: p.width, height: p.height, used: self.frame }
             }
             None => Slot::Failed,
         };
@@ -194,7 +214,7 @@ impl Images {
         }
         let frame = self.frame;
         self.slots.retain(|_, slot| match slot {
-            Slot::Ready { id, used } if frame - *used > IDLE_FRAMES => {
+            Slot::Ready { id, used, .. } if frame - *used > IDLE_FRAMES => {
                 renderer.remove_image(*id);
                 false
             }

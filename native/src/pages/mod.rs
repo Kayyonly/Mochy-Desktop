@@ -51,6 +51,10 @@ impl<'c> Covers<'c> {
         self.images.get(self.backend, url, w, h, self.scale)
     }
 
+    pub fn get_fit(&mut self, url: &str, max_w: f32, max_h: f32) -> Option<(ImageId, f32)> {
+        self.images.get_fit(self.backend, url, max_w, max_h, self.scale)
+    }
+
     pub fn haze(&mut self, url: &str) -> Option<ImageId> {
         self.images.haze(self.backend, url)
     }

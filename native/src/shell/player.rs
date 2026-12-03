@@ -5,9 +5,118 @@ use super::{lyrics, queue, Shell};
 use crate::gfx::{Backdrop, Color, Edge, Fill, ImageId, Layer, Mask, Rect, Scene, TextSystem};
 use crate::theme::{bold, font, TEXT};
 use crate::transport::{play_glyph, skip_glyph};
-use crate::ui::{col, div, icon, id, row, text, Curve, El, Id, Ui};
+use crate::ui::{col, div, icon, id, row, sub, text, Curve, El, Id, Ui};
+use crate::video::VideoEdgeColors;
 use crate::widgets::{bounce, hover, icon_button};
 use std::f32::consts::PI;
+
+// edge colors drift calmly over this duration and ignore tiny frame to frame changes like the phone's video mode
+const VIDEO_AMBIENT_FADE_SECS: f32 = 1.4;
+const VIDEO_AMBIENT_MIN_CHANGE: f32 = 0.04;
+const VIDEO_AMBIENT_DEFAULT: Color = Color::hex(0x141416);
+
+// eased edge colors sampled from the playing youtube video so the player backdrop adapts calmly without moving
+pub(super) struct VideoAmbient {
+    last_raw: Option<VideoEdgeColors>,
+    from_left: Color,
+    from_right: Color,
+    from_bottom: Color,
+    to_left: Color,
+    to_right: Color,
+    to_bottom: Color,
+    start: f32,
+}
+
+impl Default for VideoAmbient {
+    fn default() -> Self {
+        Self {
+            last_raw: None,
+            from_left: VIDEO_AMBIENT_DEFAULT,
+            from_right: VIDEO_AMBIENT_DEFAULT,
+            from_bottom: VIDEO_AMBIENT_DEFAULT,
+            to_left: VIDEO_AMBIENT_DEFAULT,
+            to_right: VIDEO_AMBIENT_DEFAULT,
+            to_bottom: VIDEO_AMBIENT_DEFAULT,
+            start: 0.0,
+        }
+    }
+}
+
+impl VideoAmbient {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn follow(&mut self, next: VideoEdgeColors, time: f32) {
+        if let Some(prev) = self.last_raw {
+            if rgb_dist(prev.left, next.left) < VIDEO_AMBIENT_MIN_CHANGE
+                && rgb_dist(prev.right, next.right) < VIDEO_AMBIENT_MIN_CHANGE
+                && rgb_dist(prev.bottom, next.bottom) < VIDEO_AMBIENT_MIN_CHANGE
+            {
+                return;
+            }
+        }
+        let (cur_l, cur_r, cur_b) = self.colors(time);
+        self.last_raw = Some(next);
+        self.from_left = cur_l;
+        self.from_right = cur_r;
+        self.from_bottom = cur_b;
+        self.to_left = tone_edge(next.left, 0.22, 0.86);
+        self.to_right = tone_edge(next.right, 0.19, 0.80);
+        self.to_bottom = tone_edge(next.bottom, 0.17, 0.82);
+        self.start = time;
+    }
+
+    pub(super) fn colors(&self, time: f32) -> (Color, Color, Color) {
+        let t = if VIDEO_AMBIENT_FADE_SECS <= 0.0 {
+            1.0
+        } else {
+            Curve::FastOutSlowIn.at(((time - self.start) / VIDEO_AMBIENT_FADE_SECS).clamp(0.0, 1.0))
+        };
+        (
+            self.from_left.lerp(self.to_left, t),
+            self.from_right.lerp(self.to_right, t),
+            self.from_bottom.lerp(self.to_bottom, t),
+        )
+    }
+}
+
+fn rgb_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+}
+
+// keeps the video edge hue while holding lightness calm so white lyrics and controls always read cleanly
+fn tone_edge(rgb: [f32; 3], max_lightness: f32, sat_scale: f32) -> Color {
+    let (r, g, b) = (rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    let s = if d < 1e-5 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()) };
+    let h = if d < 1e-5 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    } * 60.0;
+    let s = (s * sat_scale).clamp(0.0, 0.72);
+    let l = l.clamp(0.06, max_lightness);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let (r1, g1, b1) = match h as u32 / 60 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c * 0.5;
+    Color::rgba(r1 + m, g1 + m, b1 + m, 1.0)
+}
 
 pub(super) const OPEN_SECS: f32 = 0.62;
 pub(super) const CLOSE_SECS: f32 = 0.48;
@@ -95,27 +204,59 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         if corner_wanted { Curve::Ios } else { Curve::FastOutSlowIn },
     );
 
-    // the wash, a 48 pixel soft still cover flowing like liquid like the phone's CoverGradientBackdrop, run at quarter size
-    let wash = shell.images.soft(&shell.backend, &url);
-    match (shell.warp.as_ref(), wash) {
-        (Some(warp_shader), Some(soft)) => {
-            let warp_t = if shell.settings.animated_backgrounds { time } else { 0.0 };
-            let warp = warp_shader.effect().float2("resolution", w * s, h * s).float("time", warp_t).float("zoom", WARP_ZOOM).image_stretched("image", soft);
-            scene.shader_scaled(full, warp, 0.25);
-        }
-        _ => scene.fill(full, 0.0, Color::hex(0x141414)),
-    }
-    scene.fill(full, 0.0, Color::BLACK.with_alpha(WARP_SHADE));
+    let song_key = shell.current.as_ref().map(|s| s.id.as_str()).unwrap_or("");
+    let yt_active = shell.yt_video_image.is_some();
+    let yt_fade = ui.flag(sub(id("fp-yt-bg-fade"), id(song_key)), yt_active, if anim { 0.55 } else { 0.0 });
+    let (edge_left, edge_right, edge_bottom) = shell.yt_ambient.colors(time);
 
-    // the artwork column, a sharp square cover over its flipped blurred reflection with a progressive blur across the seam and a dissolve on the right
+    // album and animated cover wash runs when youtube video isn't fully covering the backdrop
+    if yt_fade < 0.999 {
+        let wash = shell.images.soft(&shell.backend, &url);
+        match (shell.warp.as_ref(), wash) {
+            (Some(warp_shader), Some(soft)) => {
+                let warp_t = if shell.settings.animated_backgrounds { time } else { 0.0 };
+                let warp = warp_shader.effect().float2("resolution", w * s, h * s).float("time", warp_t).float("zoom", WARP_ZOOM).image_stretched("image", soft);
+                scene.shader_scaled(full, warp, 0.25);
+            }
+            _ => scene.fill(full, 0.0, Color::hex(0x141414)),
+        }
+        scene.fill(full, 0.0, Color::BLACK.with_alpha(WARP_SHADE));
+    }
+    // youtube video uses calm edge colors sampled from the live video instead of a moving cover warp
+    if yt_fade > 0.001 {
+        scene.fill(
+            full,
+            0.0,
+            Fill::Linear {
+                from: (0.0, 0.0),
+                to: (w, 0.0),
+                start: edge_left.with_alpha(yt_fade),
+                end: edge_right.with_alpha(yt_fade),
+            },
+        );
+        scene.fill(
+            Rect::new(0.0, h * 0.42, w, h * 0.58),
+            0.0,
+            Fill::Linear {
+                from: (0.0, h * 0.42),
+                to: (0.0, h),
+                start: Color::TRANSPARENT,
+                end: edge_bottom.with_alpha(0.65 * yt_fade),
+            },
+        );
+    }
+
+    // the artwork column, a sharp square cover (or live video) dissolving smoothly into the backdrop
     let glare = shell.images.glare(&url);
     let static_cover = shell.images.get(&shell.backend, &url, cw, cw, s);
-    let live_canvas = shell.canvas_image;
-    let canvas_fade = ui.flag(id("fp-canvas-fade"), live_canvas.is_some(), if anim { 0.45 } else { 0.0 });
+    let live_canvas = shell.yt_video_image.or(shell.canvas_image);
+    let canvas_fade = ui.flag(sub(id("fp-canvas-fade"), id(song_key)), live_canvas.is_some(), if anim { 0.45 } else { 0.0 });
     let active_cover = live_canvas.or(static_cover);
     let sq = cw.min(h * 0.74);
-    if let Some(soft) = shell.canvas_bg {
-        draw_mirror(scene, soft, cw, sq, w, h, MIRROR_STRENGTH * canvas_fade);
+    if yt_fade < 0.999 {
+        if let Some(soft) = shell.canvas_bg {
+            draw_mirror(scene, soft, cw, sq, w, h, MIRROR_STRENGTH * canvas_fade * (1.0 - yt_fade));
+        }
     }
 
     if let Some(cover) = active_cover {
@@ -127,12 +268,25 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
 
         scene.push_layer(Layer::new(col_rect).mask(Mask::linear((cw - DISSOLVE, 0.0), (cw, 0.0), 1.0, 0.0).eased()));
 
-        // 1. blurred flipped bottom extension underneath so the square artwork's lower edge melts into it with zero seam line
-        scene.push_layer(Layer::new(bot_rect).blur(32.0));
-        scene.image_uv(cover, bot_rect, [0.0, 1.0, 1.0, 0.22], 0.0, 1.0);
-        scene.pop_layer();
+        // below youtube video, melt into its calm bottom edge color instead of a moving blurred reflection
+        if yt_active {
+            scene.fill(
+                bot_rect,
+                0.0,
+                Fill::Linear {
+                    from: (0.0, bot_rect.y),
+                    to: (0.0, h),
+                    start: edge_bottom,
+                    end: edge_left.lerp(edge_bottom, 0.55),
+                },
+            );
+        } else {
+            scene.push_layer(Layer::new(bot_rect).blur(32.0));
+            scene.image_uv(cover, bot_rect, [0.0, 1.0, 1.0, 0.22], 0.0, 1.0);
+            scene.pop_layer();
+        }
 
-        // the sharp square cover on top, its bottom edge eased gently into the blurred reflection below
+        // the sharp square cover or video on top, its bottom edge eased gently into what's below
         scene.push_layer(Layer::new(top_rect).mask(Mask::linear((0.0, sq - overlap), (0.0, sq), 1.0, 0.0).eased()));
         if let Some(st) = static_cover {
             if canvas_fade < 0.999 {
@@ -146,32 +300,37 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         }
         scene.pop_layer();
 
-        // 3. progressive blur on top across the lower transition so the square artwork dissolves silkily behind the controls
+        // progressive blur across the lower transition so artwork dissolves silkily behind the controls
         let seam_h = (sq * 0.30).clamp(96.0, 175.0);
-        let prog_y = (sq - seam_h).max(0.0);
-        let prog_rect = Rect::new(0.0, prog_y, cw, h - prog_y);
-        scene.backdrop(Backdrop::progressive(prog_rect, 38.0, Edge::Bottom).ramp(0.62));
+        if !yt_active {
+            let prog_y = (sq - seam_h).max(0.0);
+            let prog_rect = Rect::new(0.0, prog_y, cw, h - prog_y);
+            scene.backdrop(Backdrop::progressive(prog_rect, 38.0, Edge::Bottom).ramp(0.62));
+        }
 
-        // 4. subtle readability shade over the lower controls region
+        // subtle readability shade over the lower controls region
         let foot = Rect::new(0.0, (sq - seam_h * 0.5).max(0.0), cw, h - (sq - seam_h * 0.5).max(0.0));
         scene.fill(
             foot,
             0.0,
-            Fill::Linear { from: (0.0, foot.y), to: (0.0, h), start: Color::TRANSPARENT, end: Color::BLACK.with_alpha(0.56) },
+            Fill::Linear { from: (0.0, foot.y), to: (0.0, h), start: Color::TRANSPARENT, end: Color::BLACK.with_alpha(if yt_active { 0.44 } else { 0.56 }) },
         );
-        if glare > 0.004 {
+        if !yt_active && glare > 0.004 {
             let dark = Color::BLACK.with_alpha(TITLE_GLARE * glare);
             scene.fill(foot, 0.0, Fill::Linear { from: (0.0, foot.y), to: (0.0, h * 0.72), start: Color::TRANSPARENT, end: dark });
         }
         scene.pop_layer();
 
-        // soft right-edge progressive blur melting the artwork column into the lyrics backdrop
-        let band = Backdrop::progressive(Rect::new(cw - DISSOLVE - 50.0, 0.0, DISSOLVE + 110.0, h), 54.0, Edge::Right);
-        scene.backdrop(band.mask(Mask::linear((cw, 0.0), (cw + 60.0, 0.0), 1.0, 0.0)));
+        // soft right edge progressive blur melting the cover into the lyrics backdrop
+        if !yt_active {
+            let band = Backdrop::progressive(Rect::new(cw - DISSOLVE - 50.0, 0.0, DISSOLVE + 110.0, h), 54.0, Edge::Right);
+            scene.backdrop(band.mask(Mask::linear((cw, 0.0), (cw + 60.0, 0.0), 1.0, 0.0)));
+        }
     }
 
     // the panel shade and the glare guard as one gradient, clear where the dissolve starts and held from the cover's edge to the window's
-    let panel = 1.0 - (1.0 - PANEL_SHADE) * (1.0 - GLARE_SHADE * glare);
+    let cover_panel = 1.0 - (1.0 - PANEL_SHADE) * (1.0 - GLARE_SHADE * glare);
+    let panel = cover_panel * (1.0 - yt_fade) + 0.12 * yt_fade;
     let from = cw - DISSOLVE;
     scene.fill(Rect::new(from, 0.0, w - from, h), 0.0, Fill::Linear { from: (from, 0.0), to: (cw, 0.0), start: Color::TRANSPARENT, end: Color::BLACK.with_alpha(panel) });
 

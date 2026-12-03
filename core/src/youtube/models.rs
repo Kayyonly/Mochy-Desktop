@@ -301,3 +301,18 @@ pub struct StreamInfo {
     #[serde(skip)]
     pub patched_init: Option<Vec<u8>>,
 }
+
+// adaptive h.264 video stream from youtube with dash init and segment index byte ranges
+#[derive(Clone, Debug)]
+pub struct VideoStreamInfo {
+    pub video_id: String,
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub init_range: Option<(u64, u64)>,
+    pub index_range: Option<(u64, u64)>,
+    pub content_length: Option<u64>,
+    pub duration: Option<f64>,
+}

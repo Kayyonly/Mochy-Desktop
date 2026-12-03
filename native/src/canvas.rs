@@ -1,20 +1,26 @@
-// animated covers from the phone (AppleMusicCanvasProvider and MonochromeApiCanvas), finding a song's motion artwork and streaming looping 512x512 rgba frames into one reused gpu texture
+// animated covers and artist banners ported from the phone, using apple music, tidal, boidu and koiiverse
 
 use crate::backend::Wake;
 use crate::gfx::{Gpu, ImageId, Renderer};
+use crate::video::{self, PureH264Loop};
 use mochy_core::youtube::models::SongItem;
 use serde_json::Value;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 
-const FRAME_SIZE: u32 = 512;
+pub const FRAME_SIZE_HQ: u32 = 768;
+pub const FRAME_SIZE_LQ: u32 = 512;
+pub const BANNER_HQ: (u32, u32) = (1280, 720);
+pub const BANNER_LQ: (u32, u32) = (854, 480);
 
-// the android provider's apple music web token as a fallback, refreshed from music.apple.com when needed
-const FALLBACK_APPLE_TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzgxMDMyODU1LCJleHAiOjE3ODQwNTY4NTUsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.fiMFcJWkfSlxKP9NVA0UW9CbItD1Rge0SISuepz203XcpU762OqdCpU9M-YkmtKkjRmaIWtjsfGgqZPrlMonpA";
+// the phone's bundled apple music web player token, only used while music.apple.com cannot be reached
+const FALLBACK_APPLE_TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzkwODk0NTM2LCJleHAiOjE3OTY5NDI1MzYsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.VPhwMsGxew0uPgpC1HvhCyQmaWNI5AmJsCxSRT3NFlbF79Gtfdg2O1r-QZv6Gbj7lzYtCSxsmcVDbWA9ujHsHA";
+
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
 
 const TIDAL_INSTANCES: &[&str] = &[
     "https://eu-central.monochrome.tf/",
@@ -23,52 +29,52 @@ const TIDAL_INSTANCES: &[&str] = &[
     "https://api.monochrome.tf/",
 ];
 
-// the web player's token and when it runs out, the bundled fallback is never kept so a failed fetch is tried again next time
-static APPLE_TOKEN: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> = OnceLock::new();
+const BOIDU_ALBUM_CANVAS: &str = "https://artwork.boidu.dev/";
+const KOIIVERSE_ARTIST_VIDEO: &str = "https://artwork-archivetune.koiiverse.cloud/";
 
-// a token is swapped this long before it runs out, so a lookup never starts with one about to expire
+// further than this from the song's length, a search result is another recording and skipped
+const DURATION_TOLERANCE_SECS: f64 = 4.0;
+
+// token refresh window and failure cooldown, matching the phone
 const TOKEN_MARGIN_SECS: u64 = 600;
 const TOKEN_GUESS_SECS: u64 = 6 * 3600;
+const TOKEN_RETRY_COOLDOWN_SECS: u64 = 10 * 60;
 
-// finds an animated cover url (hls m3u8 or mp4) for an album or playlist using apple music + tidal
-async fn lookup_album_canvas_url(http: &reqwest::Client, title: &str, artist: &str) -> Option<String> {
-    let clean_title = clean_song_title(title);
-    let clean_artist = clean_artist_name(artist);
-    if clean_title.chars().count() < 2 {
-        return None;
-    }
-    let query = if clean_artist.is_empty() || clean_title.to_lowercase().contains(&clean_artist.to_lowercase()) {
-        clean_title.clone()
-    } else {
-        format!("{clean_artist} {clean_title}")
-    };
-    let search = [("term", query.as_str()), ("types", "albums"), ("limit", "6"), ("extend", "editorialVideo")];
-    let root = apple_get(http, "https://amp-api.music.apple.com/v1/catalog/us/search", &search).await?;
-    for item in root.pointer("/results/albums/data")?.as_array()? {
-        let Some(attrs) = item.get("attributes") else { continue };
-        let name = attrs.get("name").and_then(Value::as_str).unwrap_or("");
-        let r_artist = attrs.get("artistName").and_then(Value::as_str).unwrap_or("");
-        if !same_song(name, &clean_title) {
-            continue;
-        }
-        if !clean_artist.is_empty() && !same_artist(r_artist, &clean_artist) {
-            continue;
-        }
-        if let Some(url) = attrs.get("editorialVideo").and_then(extract_editorial_video) {
-            return Some(url);
-        }
-    }
-    None
+// lookup cache lifetimes, hits stay for a day and misses clear after ten minutes so a blip doesn't stick
+const HIT_TTL: Duration = Duration::from_secs(24 * 3600);
+const MISS_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct TokenState {
+    cached: Option<(String, u64)>,
+    retry_after: u64,
 }
 
-// an artist's moving banner, still banner, bio and newest release from apple music (AppleMusicArtistBackgroundProvider)
+static APPLE_TOKEN: OnceLock<tokio::sync::Mutex<TokenState>> = OnceLock::new();
+static URL_CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, Instant)>>> = OnceLock::new();
+static ARTIST_CACHE: OnceLock<Mutex<HashMap<String, (Option<ArtistEditorial>, Instant)>>> = OnceLock::new();
+
+// an artist's editorial art, motion banner, name logo, bio and latest release from apple music
 #[derive(Clone, Debug, Default)]
 pub struct ArtistEditorial {
     pub video: Option<String>,
+    pub video_square: Option<String>,
+    // the still frame of the wide loop (or square loop), shown before the video starts so nothing pops
+    pub preview_frame: Option<String>,
     // an mzstatic template with a {w}x{h} slot, sized by apple_art
     pub banner: Option<String>,
+    // the artist's white transparent name logo and its width over height ratio
+    pub logo: Option<String>,
+    pub logo_aspect: Option<f32>,
     pub bio: Option<String>,
     pub latest: Option<AppleRelease>,
+}
+
+impl ArtistEditorial {
+    // prefers the 16 by 9 wide loop on desktop and falls back to the square one when missing
+    pub fn preferred_video(&self) -> Option<&str> {
+        self.video.as_deref().or(self.video_square.as_deref())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -79,26 +85,53 @@ pub struct AppleRelease {
     pub single: bool,
 }
 
-// a sized link from apple's artwork template
+// a sized jpg link from apple's artwork template
 pub fn apple_art(template: &str, w: u32, h: u32) -> String {
-    template.replace("{w}", &w.to_string()).replace("{h}", &h.to_string()).replace("{f}", "jpg").replace("{c}", "cc")
+    apple_art_format(template, w, h, "jpg")
 }
 
+// a sized link from apple's artwork template, png or webp keeps transparency for artist logos
+pub fn apple_art_format(template: &str, w: u32, h: u32, format: &str) -> String {
+    let crop = if format == "jpg" { "cc" } else { "bb" };
+    let filled = template
+        .replace("{w}", &w.to_string())
+        .replace("{h}", &h.to_string())
+        .replace("{f}", format)
+        .replace("{c}", crop);
+    for ext in [".jpg", ".jpeg", ".png", ".webp"] {
+        if let Some(stem) = filled.strip_suffix(ext) {
+            return format!("{stem}.{format}");
+        }
+    }
+    filled
+}
+
+// looks up an artist's moving banner, preview still, name logo, bio and latest release from apple music
 pub async fn lookup_artist_editorial(http: &reqwest::Client, name: &str) -> Option<ArtistEditorial> {
-    let wanted = norm(name);
+    let wanted = fold(name);
     if wanted.chars().count() < 2 {
         return None;
     }
+    let cache_key = format!("artist|{wanted}");
+    if let Some(cached) = cache_get(&ARTIST_CACHE, &cache_key) {
+        return cached;
+    }
+    let found = fetch_artist_editorial(http, name, &wanted).await;
+    cache_put(&ARTIST_CACHE, cache_key, found.clone());
+    found
+}
+
+async fn fetch_artist_editorial(http: &reqwest::Client, name: &str, wanted: &str) -> Option<ArtistEditorial> {
     let found = apple_get(http, "https://amp-api.music.apple.com/v1/catalog/us/search", &[("term", name), ("types", "artists"), ("limit", "5")]).await?;
     let mut scored: Vec<(i32, String)> = found
         .pointer("/results/artists/data")?
         .as_array()?
         .iter()
         .filter_map(|item| {
-            let got = norm(item.pointer("/attributes/name")?.as_str()?);
+            let got = fold(item.pointer("/attributes/name")?.as_str()?);
             let score = if got == wanted {
                 10
-            } else if got.contains(&wanted) || wanted.contains(&got) {
+            } else if got.contains(wanted) || wanted.contains(&got) {
                 5
             } else {
                 return None;
@@ -108,15 +141,58 @@ pub async fn lookup_artist_editorial(http: &reqwest::Client, name: &str) -> Opti
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0));
     for (score, id) in scored {
+        if score < 5 {
+            continue;
+        }
         let url = format!("https://amp-api.music.apple.com/v1/catalog/us/artists/{id}");
-        let root = apple_get(http, &url, &[("extend", "editorialVideo,editorialArtwork,artistBio"), ("views", "latest-release")]).await?;
-        let artist = root.pointer("/data/0")?;
-        let attrs = artist.get("attributes")?;
+        let Some(root) = apple_get(http, &url, &[("extend", "editorialVideo,editorialArtwork,artistBio"), ("views", "latest-release")]).await else {
+            continue;
+        };
+        let Some(artist) = root.pointer("/data/0") else { continue };
+        let Some(attrs) = artist.get("attributes") else { continue };
         let video = attrs.get("editorialVideo");
         let art = attrs.get("editorialArtwork");
-        let motion = |keys: &[&str]| keys.iter().find_map(|k| video?.get(*k)?.get("video")?.as_str().map(str::to_string));
-        let wide = motion(&["motionArtistWide16x9", "motionArtistFullscreen16x9", "motionDetailRaw", "motionArtistSquare1x1"]);
-        let banner = ["bannerUber", "storeFlowcase", "subscriptionHero", "originalFlowcaseBrick"].iter().find_map(|k| art?.get(*k)?.get("url")?.as_str().map(str::to_string));
+
+        let motion_obj = |keys: &[&str]| keys.iter().find_map(|k| video?.get(*k).filter(|v| v.get("video").and_then(Value::as_str).is_some_and(|s| !s.is_empty())));
+        let wide_obj = motion_obj(&["motionArtistWide16x9", "motionArtistFullscreen16x9", "motionDetailRaw"]);
+        let square_obj = motion_obj(&["motionArtistSquare1x1", "motionDetailSquare", "motionSquareVideo1x1"]);
+
+        let wide_url = wide_obj
+            .and_then(|o| o.get("video"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| extract_any_video(video))
+            .or_else(|| extract_any_video(art));
+        let square_url = square_obj.and_then(|o| o.get("video")).and_then(Value::as_str).map(str::to_string);
+
+        // desktop hero is wide, so prefer the wide loop's preview frame first and fall back to the square one
+        let preview_frame = wide_obj
+            .or(square_obj)
+            .and_then(|o| o.pointer("/previewFrame/url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let logo_obj = art.and_then(|a| {
+            a.get("musicContentColorLogoTrimmed")
+                .or_else(|| a.get("musicContentLogoTrimmed"))
+                .or_else(|| {
+                    a.as_object()?
+                        .iter()
+                        .find(|(k, v)| k.to_ascii_lowercase().contains("logotrimmed") && v.get("url").and_then(Value::as_str).is_some())
+                        .map(|(_, v)| v)
+                })
+        });
+        let logo = logo_obj.and_then(|l| l.get("url")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let logo_aspect = logo_obj.and_then(|l| {
+            let w = l.get("width").and_then(Value::as_f64)? as f32;
+            let h = l.get("height").and_then(Value::as_f64)? as f32;
+            (w > 0.0 && h > 0.0).then_some(w / h)
+        });
+
+        let banner = ["bannerUber", "storeFlowcase", "subscriptionHero", "originalFlowcaseBrick", "centeredFullscreenBackground"]
+            .iter()
+            .find_map(|k| art?.get(*k)?.get("url")?.as_str().filter(|s| !s.is_empty()).map(str::to_string));
         let bio = attrs.get("artistBio").and_then(Value::as_str).map(plain_text).filter(|b| !b.is_empty());
         let latest = artist.pointer("/views/latest-release/data/0/attributes").and_then(|r| {
             let name = r.get("name")?.as_str()?;
@@ -128,9 +204,51 @@ pub async fn lookup_artist_editorial(http: &reqwest::Client, name: &str) -> Opti
                 single: r.get("isSingle").and_then(Value::as_bool).unwrap_or(false),
             })
         });
-        let editorial = ArtistEditorial { video: wide, banner, bio, latest };
-        if score == 10 || editorial.video.is_some() || editorial.banner.is_some() {
+        let editorial = ArtistEditorial { video: wide_url, video_square: square_url, preview_frame, banner, logo, logo_aspect, bio, latest };
+        if score == 10 || editorial.preferred_video().is_some() || editorial.logo.is_some() || editorial.preview_frame.is_some() || editorial.banner.is_some() {
             return Some(editorial);
+        }
+    }
+    None
+}
+
+// when apple music has no artist motion video, check the artist's top songs like the phone does
+pub async fn lookup_artist_fallback_video(http: &reqwest::Client, artist_name: &str, top_songs: &[SongItem]) -> Option<String> {
+    let clean_artist = clean_artist_name(artist_name);
+    if clean_artist.chars().count() < 2 {
+        return None;
+    }
+    let cache_key = format!("artist_fb|{}", fold(&clean_artist));
+    if let Some(cached) = cache_get(&URL_CACHE, &cache_key) {
+        return cached;
+    }
+    let mut found = None;
+    for song in top_songs.iter().take(3) {
+        let clean_title = clean_song_title(&song.title);
+        if clean_title.chars().count() < 2 {
+            continue;
+        }
+        if let Some(url) = lookup_koiiverse(http, &clean_title, &clean_artist, song.album.as_ref().map(|a| a.name.as_str()), song.duration).await {
+            found = Some(url);
+            break;
+        }
+        let album = song.album.as_ref().map(|a| a.name.as_str());
+        if let Some(url) = lookup_apple_song(http, &clean_title, &clean_artist, album, song.duration).await {
+            found = Some(url);
+            break;
+        }
+    }
+    cache_put(&URL_CACHE, cache_key, found.clone());
+    found
+}
+
+fn extract_any_video(editorial: Option<&Value>) -> Option<String> {
+    let map = editorial?.as_object()?;
+    for value in map.values() {
+        for field in ["video", "videoUrl", "hlsUrl"] {
+            if let Some(u) = value.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                return Some(u.to_string());
+            }
         }
     }
     None
@@ -148,133 +266,104 @@ fn plain_text(html: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").trim().to_string()
+    out.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .trim()
+        .to_string()
 }
 
-// finds an animated cover url (hls m3u8 or mp4) using the phone's apple music + tidal lookup
+// finds an animated cover url for an album via apple music and boidu
+async fn lookup_album_canvas_url(http: &reqwest::Client, title: &str, artist: &str) -> Option<String> {
+    let clean_title = clean_song_title(title);
+    let clean_artist = clean_artist_name(artist);
+    if clean_title.chars().count() < 2 {
+        return None;
+    }
+    let cache_key = format!("album|{}|{}", fold(&clean_title), fold(&clean_artist));
+    if let Some(cached) = cache_get(&URL_CACHE, &cache_key) {
+        return cached;
+    }
+    let mut found = lookup_apple_album(http, &clean_title, &clean_artist).await;
+    if found.is_none() && clean_artist.chars().count() >= 2 {
+        found = lookup_boidu_album(http, &clean_title, &clean_artist).await;
+    }
+    cache_put(&URL_CACHE, cache_key, found.clone());
+    found
+}
+
+// finds an animated cover url for a song via the phone's apple music and tidal providers
 async fn lookup_canvas_url(http: &reqwest::Client, title: &str, artist: &str, album: Option<&str>, duration_sec: Option<i64>) -> Option<String> {
     let clean_title = clean_song_title(title);
     let clean_artist = clean_artist_name(artist);
     if clean_title.chars().count() < 2 || clean_artist.chars().count() < 2 {
         return None;
     }
-    if let Some(url) = lookup_apple(http, &clean_title, &clean_artist, album, duration_sec).await {
-        return Some(url);
+    let cache_key = format!("song|{}|{}|{}|{}", fold(&clean_title), fold(&clean_artist), album.map(fold).unwrap_or_default(), duration_sec.unwrap_or(0));
+    if let Some(cached) = cache_get(&URL_CACHE, &cache_key) {
+        return cached;
     }
-    let found = lookup_tidal(http, &clean_title, &clean_artist, album, duration_sec).await;
+    let mut found = lookup_apple_song(http, &clean_title, &clean_artist, album, duration_sec).await;
     if found.is_none() {
-        eprintln!("No animated cover for \"{clean_title}\" by {clean_artist}.");
+        found = lookup_tidal(http, &clean_title, &clean_artist, album, duration_sec).await;
     }
+    if found.is_none() {
+        if let Some(alb) = album.map(str::trim).filter(|a| a.chars().count() >= 2) {
+            found = lookup_boidu_album(http, alb, &clean_artist).await;
+        }
+    }
+    if found.is_none() {
+        found = lookup_koiiverse(http, &clean_title, &clean_artist, album, duration_sec).await;
+    }
+    cache_put(&URL_CACHE, cache_key, found.clone());
     found
 }
 
-// apple's motion covers are an hls list of sizes up to 4k hevc, and the smallest h.264 one that still covers what we draw is far lighter to fetch and decode
-async fn light_variant(http: &reqwest::Client, url: &str, side: u32) -> String {
-    if !url.contains(".m3u8") {
-        return url.to_string();
-    }
-    let list = match http.get(url).timeout(Duration::from_secs(8)).send().await {
-        Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
-        _ => String::new(),
-    };
-    pick_variant(url, &list, side).unwrap_or_else(|| url.to_string())
-}
-
-// each stream's codec, short side, bitrate and link from a master playlist, then the pick
-fn pick_variant(master: &str, list: &str, side: u32) -> Option<String> {
-    let mut found: Vec<(bool, u32, u64, String)> = Vec::new();
-    let mut lines = list.lines().map(str::trim);
-    while let Some(line) = lines.next() {
-        let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") else { continue };
-        let Some(uri) = lines.by_ref().find(|l| !l.is_empty() && !l.starts_with('#')) else { break };
-        let short = hls_attr(attrs, "RESOLUTION")
-            .and_then(|r| r.split_once('x'))
-            .and_then(|(w, h)| Some(w.parse::<u32>().ok()?.min(h.parse().ok()?)))
-            .unwrap_or(0);
-        let avc = hls_attr(attrs, "CODECS").is_some_and(|c| c.contains("avc1"));
-        let rate = hls_attr(attrs, "BANDWIDTH").and_then(|b| b.parse().ok()).unwrap_or(u64::MAX);
-        found.push((avc, short, rate, resolve_link(master, uri)));
-    }
-    // h.264 when there is any, since every ffmpeg decodes it cheaply while hevc and dolby vision cost several times more
-    let any_avc = found.iter().any(|v| v.0);
-    let pool: Vec<&(bool, u32, u64, String)> = found.iter().filter(|v| v.0 || !any_avc).collect();
-    pool.iter()
-        .filter(|v| v.1 >= side)
-        .min_by_key(|v| (v.1, v.2))
-        .or_else(|| pool.iter().max_by_key(|v| (v.1, std::cmp::Reverse(v.2))))
-        .map(|v| v.3.clone())
-}
-
-// one attribute from an hls tag, where quoted values can hold commas
-fn hls_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
-    let mut rest = attrs;
-    while !rest.is_empty() {
-        let (name, after) = rest.split_once('=')?;
-        let (value, next) = match after.strip_prefix('"') {
-            Some(quoted) => {
-                let end = quoted.find('"')?;
-                (&quoted[..end], quoted[end + 1..].trim_start_matches(','))
-            }
-            None => after.split_once(',').unwrap_or((after, "")),
-        };
-        if name.trim() == key {
-            return Some(value);
-        }
-        rest = next;
-    }
-    None
-}
-
-// a playlist's link made whole against the playlist it came from
-fn resolve_link(base: &str, link: &str) -> String {
-    if link.starts_with("http://") || link.starts_with("https://") {
-        return link.to_string();
-    }
-    let base = base.split(['?', '#']).next().unwrap_or(base);
-    if let Some(path) = link.strip_prefix('/') {
-        let origin_end = base.find("://").map_or(0, |i| i + 3);
-        let host_end = base[origin_end..].find('/').map_or(base.len(), |i| origin_end + i);
-        return format!("{}/{path}", &base[..host_end]);
-    }
-    match base.rfind('/') {
-        Some(i) => format!("{}/{link}", &base[..i]),
-        None => link.to_string(),
-    }
-}
-
 async fn apple_token(http: &reqwest::Client) -> String {
-    let lock = APPLE_TOKEN.get_or_init(|| tokio::sync::RwLock::new(None));
+    let lock = APPLE_TOKEN.get_or_init(|| tokio::sync::Mutex::new(TokenState::default()));
+    let mut state = lock.lock().await;
     let now = unix_secs();
-    if let Some((tok, expires)) = lock.read().await.clone() {
+    if let Some((ref tok, expires)) = state.cached {
         if now + TOKEN_MARGIN_SECS < expires {
-            return tok;
+            return tok.clone();
         }
+    }
+    if now < state.retry_after {
+        return state.cached.as_ref().map(|(t, _)| t.clone()).unwrap_or_else(|| FALLBACK_APPLE_TOKEN.to_string());
     }
     match fetch_apple_web_token(http).await {
         Some((tok, expires)) => {
-            *lock.write().await = Some((tok.clone(), expires));
+            state.cached = Some((tok.clone(), expires));
+            state.retry_after = 0;
             tok
         }
         None => {
-            eprintln!("Couldn't get a fresh Apple Music token, so animated covers may not load.");
-            FALLBACK_APPLE_TOKEN.to_string()
+            state.retry_after = now + TOKEN_RETRY_COOLDOWN_SECS;
+            eprintln!("Couldn't get a fresh Apple Music token, using fallback token.");
+            state.cached.as_ref().map(|(t, _)| t.clone()).unwrap_or_else(|| FALLBACK_APPLE_TOKEN.to_string())
         }
     }
 }
 
-// apple turned the token down, so the next lookup fetches a new one instead of failing the same way
+// a 401 or 403 means apple rotated the token early, so forget it and retry immediately
 async fn forget_apple_token() {
     if let Some(lock) = APPLE_TOKEN.get() {
-        *lock.write().await = None;
+        let mut state = lock.lock().await;
+        state.cached = None;
+        state.retry_after = 0;
     }
 }
 
-// the token the web player itself uses, picked out of its script the way the phone does, issued for AMPWebPlay and not expired
+// reads the web player's developer token out of music.apple.com's main script bundle
 async fn fetch_apple_web_token(http: &reqwest::Client) -> Option<(String, u64)> {
     let html = http
         .get("https://music.apple.com/us/browse")
-        .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
-        .timeout(Duration::from_secs(8))
+        .header("User-Agent", BROWSER_UA)
+        .timeout(Duration::from_secs(10))
         .send()
         .await
         .ok()?
@@ -282,50 +371,115 @@ async fn fetch_apple_web_token(http: &reqwest::Client) -> Option<(String, u64)> 
         .await
         .ok()?;
     let now = unix_secs();
-    for part in html.split("/assets/index").skip(1).take(4) {
-        let Some(end) = part.find(".js") else { continue };
-        let path = format!("https://music.apple.com/assets/index{}.js", &part[..end]);
-        let Ok(resp) = http.get(&path).timeout(Duration::from_secs(15)).send().await else { continue };
+    let scripts = extract_apple_scripts(&html);
+    for path in scripts.into_iter().take(6) {
+        let Ok(resp) = http.get(&path).header("User-Agent", BROWSER_UA).timeout(Duration::from_secs(15)).send().await else {
+            continue;
+        };
         let Ok(js) = resp.text().await else { continue };
-        for cand in js.split("eyJ").skip(1) {
-            let tail: String = cand.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.').collect();
-            if tail.matches('.').count() != 2 || tail.len() < 80 {
+        let mut fallback_jwt: Option<(String, u64)> = None;
+        // scan by index rather than splitting since both the header and payload begin with the same prefix
+        for (pos, _) in js.match_indices("eyJ") {
+            let token: String = js[pos..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                .collect();
+            if token.matches('.').count() != 2 || token.len() < 80 {
                 continue;
             }
-            let token = format!("eyJ{tail}");
             let claims = token.split('.').nth(1).and_then(base64url).and_then(|p| serde_json::from_str::<Value>(&p).ok());
-            let Some(claims) = claims.filter(|c| c.get("iss").and_then(Value::as_str) == Some("AMPWebPlay")) else { continue };
+            let Some(claims) = claims else { continue };
             let expires = claims.get("exp").and_then(Value::as_u64).unwrap_or(now + TOKEN_GUESS_SECS);
-            if expires > now + TOKEN_MARGIN_SECS {
+            if expires <= now + TOKEN_MARGIN_SECS {
+                continue;
+            }
+            if claims.get("iss").and_then(Value::as_str) == Some("AMPWebPlay") {
                 return Some((token, expires));
             }
+            if fallback_jwt.is_none() && claims.get("root_https_origin").is_some() {
+                fallback_jwt = Some((token, expires));
+            }
+        }
+        if fallback_jwt.is_some() {
+            return fallback_jwt;
         }
     }
     None
 }
 
-// one call to apple music's catalog with the web player's token, read as json
+// collects index bundles first and then any other script tags in the browse page
+fn extract_apple_scripts(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.contains(".js") {
+            return;
+        }
+        let abs = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else if trimmed.starts_with('/') {
+            format!("https://music.apple.com{trimmed}")
+        } else {
+            format!("https://music.apple.com/{trimmed}")
+        };
+        if seen.insert(abs.clone()) {
+            out.push(abs);
+        }
+    };
+    for part in html.split("/assets/index").skip(1) {
+        if let Some(end) = part.find(".js") {
+            let suffix = &part[..end + 3];
+            if suffix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '~' | '-' | '_' | '.')) {
+                push(&format!("/assets/index{suffix}"));
+            }
+        }
+    }
+    for part in html.split("<script").skip(1) {
+        let Some(tag_end) = part.find('>') else { continue };
+        let tag = &part[..tag_end];
+        for needle in ["src=\"", "src='"] {
+            if let Some(pos) = tag.find(needle) {
+                let quote = &needle[4..5];
+                let rest = &tag[pos + 5..];
+                if let Some(end) = rest.find(quote) {
+                    push(&rest[..end]);
+                }
+            }
+        }
+    }
+    out
+}
+
+// one call to apple music's catalog with the web player's token, retrying once after a 401 or 403
 async fn apple_get(http: &reqwest::Client, url: &str, query: &[(&str, &str)]) -> Option<Value> {
-    let token = apple_token(http).await;
-    let resp = http
-        .get(url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Origin", "https://music.apple.com")
-        .header("Referer", "https://music.apple.com/")
-        .query(query)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?;
-    let status = resp.status();
-    if matches!(status.as_u16(), 401 | 403) {
-        forget_apple_token().await;
+    for attempt in 0..2 {
+        let token = apple_token(http).await;
+        let resp = http
+            .get(url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Origin", "https://music.apple.com")
+            .header("Referer", "https://music.apple.com/")
+            .header("User-Agent", BROWSER_UA)
+            .query(query)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .ok()?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 401 | 403) {
+            forget_apple_token().await;
+            if attempt == 0 {
+                continue;
+            }
+            return None;
+        }
+        if !status.is_success() {
+            return None;
+        }
+        return resp.json().await.ok();
     }
-    if !status.is_success() {
-        eprintln!("Apple Music answered {status} while looking for an animated cover.");
-        return None;
-    }
-    resp.json().await.ok()
+    None
 }
 
 fn unix_secs() -> u64 {
@@ -358,97 +512,226 @@ fn base64url(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-// what a song search turned up, either the motion cover itself or the album to ask for it
-enum AppleHit {
-    Video(String),
-    Album(String),
-}
-
-async fn lookup_apple(http: &reqwest::Client, title: &str, artist: &str, album: Option<&str>, duration_sec: Option<i64>) -> Option<String> {
+// searches apple music for a song and checks every matching album candidate until one carries motion artwork
+async fn lookup_apple_song(http: &reqwest::Client, title: &str, artist: &str, album: Option<&str>, duration_sec: Option<i64>) -> Option<String> {
     let base = if title.to_lowercase().contains(&artist.to_lowercase()) { title.to_string() } else { format!("{artist} {title}") };
     let album = album.map(str::trim).filter(|a| !a.is_empty());
-    // youtube often names the album differently from apple, so a search naming it that finds nothing is tried again without it
     let mut queries = Vec::with_capacity(2);
     if let Some(alb) = album.filter(|a| !base.to_lowercase().contains(&a.to_lowercase())) {
         queries.push(format!("{base} {alb}"));
     }
     queries.push(base);
-    let mut hit = None;
+
+    let mut tried_albums = HashSet::new();
     for query in &queries {
-        hit = apple_song_hit(http, query, title, artist, album, duration_sec).await;
-        if hit.is_some() {
-            break;
+        if let Some(url) = search_apple_songs(http, query, title, artist, album, duration_sec, &mut tried_albums).await {
+            return Some(url);
         }
     }
-    match hit? {
-        AppleHit::Video(url) => Some(url),
-        AppleHit::Album(id) => {
-            let root = apple_get(http, &format!("https://amp-api.music.apple.com/v1/catalog/us/albums/{id}"), &[("extend", "editorialVideo")]).await?;
-            root.pointer("/data/0/attributes/editorialVideo").and_then(extract_editorial_video)
-        }
-    }
+    None
 }
 
-// the search result that's really this song, its motion cover if the result carries it, else its best matching album
-async fn apple_song_hit(http: &reqwest::Client, query: &str, title: &str, artist: &str, album: Option<&str>, duration_sec: Option<i64>) -> Option<AppleHit> {
-    let search = [("term", query), ("types", "songs"), ("limit", "8"), ("extend", "editorialVideo"), ("include", "albums")];
+async fn search_apple_songs(
+    http: &reqwest::Client,
+    query: &str,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    duration_sec: Option<i64>,
+    tried_albums: &mut HashSet<String>,
+) -> Option<String> {
+    let search = [("term", query), ("types", "songs"), ("limit", "10"), ("extend", "editorialVideo"), ("include", "albums")];
     let root = apple_get(http, "https://amp-api.music.apple.com/v1/catalog/us/search", &search).await?;
     let data = root.pointer("/results/songs/data")?.as_array()?;
-    let mut best: Option<(i32, String)> = None;
+
+    let mut scored: Vec<(i32, Option<String>, Option<String>)> = Vec::new();
     for item in data {
         let Some(attrs) = item.get("attributes") else { continue };
         let r_name = attrs.get("name").and_then(Value::as_str).unwrap_or("");
         let r_artist = attrs.get("artistName").and_then(Value::as_str).unwrap_or("");
-        let r_album = attrs.get("collectionName").and_then(Value::as_str).unwrap_or("");
+        // newer apple responses use album name and older ones use collection name
+        let r_album = attrs
+            .get("albumName")
+            .or_else(|| attrs.get("collectionName"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if is_blacklisted(r_name, r_album) {
+            continue;
+        }
         if !same_artist(r_artist, artist) || !same_song(r_name, title) {
             continue;
         }
-        if let (Some(want), Some(ms)) = (duration_sec, attrs.get("durationInMillis").and_then(Value::as_f64)) {
-            if ((ms / 1000.0) - want as f64).abs() > 12.0 {
-                continue;
-            }
+        let result_secs = attrs.get("durationInMillis").and_then(Value::as_f64).map(|ms| ms / 1000.0);
+        if !close_duration(result_secs, duration_sec) {
+            continue;
         }
-        let mut score = 10;
-        if r_name.eq_ignore_ascii_case(title) {
-            score += 10;
+        let score = score_apple_candidate(r_name, r_artist, r_album, title, artist, album);
+        if score < 12 {
+            continue;
         }
+        let direct = attrs.get("editorialVideo").and_then(extract_editorial_video);
+        let album_id = extract_song_album_id(item, attrs).filter(|id| !id.starts_with("pl."));
+        scored.push((score, direct, album_id));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+
+    // try every matching album in score order so a single without motion art falls through to the album that has it
+    for (_, direct, album_id) in scored {
+        if let Some(url) = direct {
+            return Some(url);
+        }
+        let Some(aid) = album_id else { continue };
+        if !tried_albums.insert(aid.clone()) {
+            continue;
+        }
+        if let Some(url) = fetch_apple_album_motion(http, &aid).await {
+            return Some(url);
+        }
+    }
+    None
+}
+
+async fn lookup_apple_album(http: &reqwest::Client, title: &str, artist: &str) -> Option<String> {
+    let query = if artist.is_empty() || title.to_lowercase().contains(&artist.to_lowercase()) {
+        title.to_string()
+    } else {
+        format!("{artist} {title}")
+    };
+    let search = [("term", query.as_str()), ("types", "albums"), ("limit", "10"), ("extend", "editorialVideo")];
+    let root = apple_get(http, "https://amp-api.music.apple.com/v1/catalog/us/search", &search).await?;
+    let data = root.pointer("/results/albums/data")?.as_array()?;
+
+    let mut scored: Vec<(i32, Option<String>, String)> = Vec::new();
+    for item in data {
+        let Some(attrs) = item.get("attributes") else { continue };
+        let Some(id) = item.get("id").and_then(Value::as_str) else { continue };
+        if id.starts_with("pl.") {
+            continue;
+        }
+        let r_name = attrs.get("name").and_then(Value::as_str).unwrap_or("");
+        let r_artist = attrs.get("artistName").and_then(Value::as_str).unwrap_or("");
+        if is_blacklisted(r_name, "") {
+            continue;
+        }
+        if !artist.is_empty() && !same_artist(r_artist, artist) {
+            continue;
+        }
+        if !same_album(r_name, title) {
+            continue;
+        }
+        let score = score_apple_candidate(r_name, r_artist, "", title, artist, Some(title));
+        if score < 12 {
+            continue;
+        }
+        let direct = attrs.get("editorialVideo").and_then(extract_editorial_video);
+        scored.push((score, direct, id.to_string()));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, direct, id) in scored {
+        if let Some(url) = direct {
+            return Some(url);
+        }
+        if let Some(url) = fetch_apple_album_motion(http, &id).await {
+            return Some(url);
+        }
+    }
+    None
+}
+
+async fn fetch_apple_album_motion(http: &reqwest::Client, album_id: &str) -> Option<String> {
+    if album_id.starts_with("pl.") {
+        return None;
+    }
+    let url = format!("https://amp-api.music.apple.com/v1/catalog/us/albums/{album_id}");
+    let root = apple_get(http, &url, &[("extend", "editorialVideo"), ("include", "tracks")]).await?;
+    let attrs = root.pointer("/data/0/attributes")?;
+    let name = attrs.get("name").and_then(Value::as_str).unwrap_or("");
+    if is_blacklisted(name, "") {
+        return None;
+    }
+    attrs.get("editorialVideo").and_then(extract_editorial_video)
+}
+
+fn score_apple_candidate(r_name: &str, r_artist: &str, r_album: &str, term: &str, artist: &str, album: Option<&str>) -> i32 {
+    let mut score = 0;
+    if !artist.is_empty() {
         if r_artist.eq_ignore_ascii_case(artist) {
-            score += 8;
+            score += 10;
+        } else {
+            score += 5;
         }
-        if let Some(alb) = album {
-            if r_album.eq_ignore_ascii_case(alb) {
+    } else {
+        score += 5;
+    }
+    let name_lower = r_name.to_lowercase();
+    let term_lower = term.to_lowercase();
+    if name_lower == term_lower {
+        score += 15;
+    } else if name_lower.contains(&term_lower) || term_lower.contains(&name_lower) {
+        score += 7;
+    } else {
+        score -= 10;
+    }
+    for word in ["deluxe", "expanded", "remastered", "remix", "version", "edit", "mix", "bonus"] {
+        let in_term = term_lower.contains(word);
+        let in_result = name_lower.contains(word);
+        if in_term && in_result {
+            score += 5;
+        } else if !in_term && in_result {
+            score -= 3;
+        }
+    }
+    if let Some(alb) = album.filter(|a| !a.is_empty()) {
+        if !r_album.is_empty() {
+            let ra = r_album.to_lowercase();
+            let wa = alb.to_lowercase();
+            if ra == wa {
+                score += 20;
+            } else if ra.contains(&wa) || wa.contains(&ra) {
                 score += 10;
             }
         }
-        if let Some(url) = attrs.get("editorialVideo").and_then(extract_editorial_video) {
-            return Some(AppleHit::Video(url));
-        }
-        let album_id = item
-            .pointer("/relationships/albums/data/0/id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                attrs
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .and_then(|u| u.split("/album/").nth(1))
-                    .and_then(|rest| rest.split('?').next())
-                    .and_then(|rest| rest.rsplit('/').next())
-                    .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
-                    .map(str::to_string)
-            });
-        if let Some(aid) = album_id {
-            if best.as_ref().is_none_or(|(s, _)| score > *s) {
-                best = Some((score, aid));
-            }
+    }
+    score
+}
+
+fn extract_song_album_id(item: &Value, attrs: &Value) -> Option<String> {
+    item.pointer("/relationships/albums/data/0/id")
+        .and_then(Value::as_str)
+        .or_else(|| attrs.get("collectionId").and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| {
+            attrs
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|u| u.split("/album/").nth(1))
+                .and_then(|rest| rest.split('?').next())
+                .and_then(|rest| rest.rsplit('/').next())
+                .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_string)
+        })
+}
+
+fn is_blacklisted(name: &str, collection: &str) -> bool {
+    let n = name.to_lowercase();
+    let c = collection.to_lowercase();
+    for bad in ["playlist", "set list", "essentials", "session"] {
+        if n.contains(bad) || c.contains(bad) {
+            return true;
         }
     }
-    best.map(|(_, id)| AppleHit::Album(id))
+    for bad in ["dj mix", "mixed", "apple music", "today's hits"] {
+        if c.contains(bad) {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_editorial_video(ev: &Value) -> Option<String> {
     // prefer square motion art first so it fills our square cover cleanly without cropping
-    for key in ["motionDetailSquare", "motionDetailRaw", "motionDetailTall", "motionDetailStatic"] {
+    for key in ["motionDetailSquare", "motionSquareVideo1x1", "motionDetailRaw", "motionDetailTall", "motionTallVideo3x4", "motionDetailStatic"] {
         let Some(asset) = ev.get(key) else { continue };
         for field in ["video", "videoUrl", "hlsUrl", "url"] {
             if let Some(u) = asset.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -456,7 +739,7 @@ fn extract_editorial_video(ev: &Value) -> Option<String> {
             }
         }
     }
-    None
+    extract_any_video(Some(ev))
 }
 
 async fn lookup_tidal(http: &reqwest::Client, title: &str, artist: &str, album: Option<&str>, duration_sec: Option<i64>) -> Option<String> {
@@ -491,10 +774,9 @@ async fn lookup_tidal(http: &reqwest::Client, title: &str, artist: &str, album: 
             if !artists_ok {
                 continue;
             }
-            if let (Some(want), Some(dur)) = (duration_sec, track.get("duration").and_then(Value::as_f64)) {
-                if (dur - want as f64).abs() > 12.0 {
-                    continue;
-                }
+            let track_secs = track.get("duration").and_then(Value::as_f64);
+            if !close_duration(track_secs, duration_sec) {
+                continue;
             }
             if let Some(vc) = track.pointer("/album/videoCover").and_then(Value::as_str) {
                 let parts: Vec<&str> = vc.split('-').collect();
@@ -510,67 +792,191 @@ async fn lookup_tidal(http: &reqwest::Client, title: &str, artist: &str, album: 
     None
 }
 
+// boidu's album motion cover endpoint from the phone
+async fn lookup_boidu_album(http: &reqwest::Client, album: &str, artist: &str) -> Option<String> {
+    let resp = http
+        .get(BOIDU_ALBUM_CANVAS)
+        .query(&[("s", album), ("a", artist)])
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    if let Some(r_artist) = body.get("artist").and_then(Value::as_str) {
+        if !same_artist(r_artist, artist) {
+            return None;
+        }
+    }
+    if let Some(r_name) = body.get("name").and_then(Value::as_str) {
+        if !same_album(r_name, album) {
+            return None;
+        }
+    }
+    body.get("animated")
+        .or_else(|| body.get("videoUrl"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+// koiiverse's song motion artwork endpoint from the phone
+async fn lookup_koiiverse(http: &reqwest::Client, song: &str, artist: &str, album: Option<&str>, duration_sec: Option<i64>) -> Option<String> {
+    let mut query: Vec<(&str, String)> = vec![("s", song.to_string()), ("a", artist.to_string())];
+    if let Some(alb) = album.filter(|a| !a.trim().is_empty()) {
+        query.push(("al", alb.to_string()));
+    }
+    if let Some(d) = duration_sec.filter(|&d| d > 0) {
+        query.push(("d", d.to_string()));
+    }
+    let resp = http.get(KOIIVERSE_ARTIST_VIDEO).query(&query).timeout(Duration::from_secs(6)).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    body.get("animated")
+        .or_else(|| body.get("videoUrl"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn find_tracks_items(v: &Value) -> Option<&Vec<Value>> {
-    if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
-        return Some(arr);
-    }
-    if let Some(arr) = v.pointer("/tracks/items").and_then(Value::as_array) {
-        return Some(arr);
-    }
     if let Some(arr) = v.get("items").and_then(Value::as_array) {
         return Some(arr);
+    }
+    if let Some(sub) = v.get("tracks") {
+        if let Some(found) = find_tracks_items(sub) {
+            return Some(found);
+        }
+    }
+    if let Some(obj) = v.as_object() {
+        for val in obj.values() {
+            if let Some(found) = find_tracks_items(val) {
+                return Some(found);
+            }
+        }
     }
     None
 }
 
 // a song's animated cover as a clip on disk, one saved before needs no network at all, else it's looked up and saved
-pub async fn song_clip(http: &reqwest::Client, song: &SongItem) -> Option<PathBuf> {
-    if let Some(path) = cached_clip(&song.id) {
+pub async fn song_clip(http: &reqwest::Client, song: &SongItem, high_quality: bool) -> Option<PathBuf> {
+    let tier = if high_quality { "hq" } else { "lq" };
+    let name = format!("{tier}_{}", song.id);
+    if let Some(path) = cached_clip(&name) {
         return Some(path);
     }
     let album = song.album.as_ref().map(|a| a.name.as_str());
     let url = lookup_canvas_url(http, &song.title, &song.artist_names(), album, song.duration).await?;
-    save_clip(http, song.id.clone(), url, FRAME_SIZE, 10).await
+    let side = if high_quality { 1080 } else { 480 };
+    save_clip(http, name, url, side, 24).await
 }
 
-// an album or playlist's animated cover, by its own name first and then by its first song's
-pub async fn collection_clip(http: &reqwest::Client, key: &str, title: &str, artist: &str, first_song: Option<&SongItem>) -> Option<PathBuf> {
-    let name = format!("col_{key}");
+// an album or playlist's animated cover, using the album's own name and artist first and then its first song
+pub async fn collection_clip(http: &reqwest::Client, key: &str, title: &str, artist: &str, is_album: bool, first_song: Option<&SongItem>, high_quality: bool) -> Option<PathBuf> {
+    let tier = if high_quality { "hq" } else { "lq" };
+    let name = format!("{tier}_col_{key}");
     if let Some(path) = cached_clip(&name) {
         return Some(path);
     }
-    let mut url = lookup_album_canvas_url(http, title, artist).await;
+    let mut url = if is_album { lookup_album_canvas_url(http, title, artist).await } else { None };
     if url.is_none() {
         if let Some(song) = first_song {
             let album = song.album.as_ref().map(|a| a.name.as_str());
             url = lookup_canvas_url(http, &song.title, &song.artist_names(), album, song.duration).await;
         }
     }
-    save_clip(http, name, url?, FRAME_SIZE, 10).await
+    let side = if high_quality { 1080 } else { 480 };
+    save_clip(http, name, url?, side, 24).await
 }
 
-// picks the stream just big enough for side pixels, then lets ffmpeg save this many seconds of it off the async threads
+// downloads the smallest h.264 stream covering side pixels straight into a cached mp4 with pure rust, falling back to ffmpeg only for streams our decoder doesn't handle
 pub async fn save_clip(http: &reqwest::Client, name: String, url: String, side: u32, seconds: u32) -> Option<PathBuf> {
-    let url = light_variant(http, &url, side).await;
-    tokio::task::spawn_blocking(move || cache_clip_for(&name, &url, seconds)).await.ok().flatten()
+    if let Some(path) = cached_clip(&name) {
+        return Some(path);
+    }
+    let dest = clip_path(&name);
+    if let Some(playable) = video::download_mp4(http, &url, &dest, side, seconds as f64).await {
+        if playable {
+            if let Some(dir) = dest.parent() {
+                prune_cache(dir, 24);
+            }
+            return Some(dest);
+        }
+        // non-h.264 file landed on disk, keep it only when desktop ffmpeg is around to decode it
+        #[cfg(not(target_os = "android"))]
+        if ffmpeg().is_some() {
+            if let Some(dir) = dest.parent() {
+                prune_cache(dir, 24);
+            }
+            return Some(dest);
+        }
+        let _ = std::fs::remove_file(&dest);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let variant = light_variant(http, &url, side).await;
+        return tokio::task::spawn_blocking(move || cache_clip_ffmpeg(&name, &variant, seconds)).await.ok().flatten();
+    }
+    #[cfg(target_os = "android")]
+    None
+}
+
+fn cache_dir() -> PathBuf {
+    if let Ok(data) = std::env::var("MOCHY_DATA_DIR") {
+        let p = PathBuf::from(data);
+        if !p.as_os_str().is_empty() {
+            return p.join("cache").join("canvas");
+        }
+    }
+    std::env::temp_dir().join("mochy-canvas")
 }
 
 fn clip_path(name: &str) -> PathBuf {
     let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    std::env::temp_dir().join("mochy-canvas").join(format!("{safe}.mp4"))
+    cache_dir().join(format!("{safe}.mp4"))
 }
 
 fn cached_clip(name: &str) -> Option<PathBuf> {
     let path = clip_path(name);
-    path.metadata().is_ok_and(|m| m.len() > 8192).then_some(path)
+    if !path.metadata().is_ok_and(|m| m.len() > 8192) {
+        return None;
+    }
+    // if ffmpeg isn't installed, make sure an old non-h.264 cache file is refreshed instead of silently failing to decode
+    #[cfg(not(target_os = "android"))]
+    let has_ffmpeg = ffmpeg().is_some();
+    #[cfg(target_os = "android")]
+    let has_ffmpeg = false;
+    if !has_ffmpeg {
+        let ok = std::fs::read(&path).ok().is_some_and(|b| video::Mp4Track::parse(&b).is_some());
+        if !ok {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    }
+    Some(path)
 }
 
-// keeps a short stretch of the motion cover as a small mp4, so it loops with no bandwidth after the first time
-fn cache_clip_for(name: &str, url: &str, seconds: u32) -> Option<PathBuf> {
-    let ffmpeg = ffmpeg()?;
-    if let Some(path) = cached_clip(name) {
-        return Some(path);
+#[cfg(not(target_os = "android"))]
+async fn light_variant(http: &reqwest::Client, url: &str, side: u32) -> String {
+    if !url.contains(".m3u8") {
+        return url.to_string();
     }
+    let list = match http.get(url).timeout(Duration::from_secs(8)).send().await {
+        Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
+        _ => String::new(),
+    };
+    video::pick_variant(url, &list, side).unwrap_or_else(|| url.to_string())
+}
+
+// desktop fallback for rare non-h.264 or mpeg-ts streams when system ffmpeg happens to be installed
+#[cfg(not(target_os = "android"))]
+fn cache_clip_ffmpeg(name: &str, url: &str, seconds: u32) -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
+    let ffmpeg = ffmpeg()?;
     let dest = clip_path(name);
     let dir = dest.parent()?.to_path_buf();
     let _ = std::fs::create_dir_all(&dir);
@@ -585,28 +991,21 @@ fn cache_clip_for(name: &str, url: &str, seconds: u32) -> Option<PathBuf> {
         .ok()?;
     if status.success() && tmp.metadata().is_ok_and(|m| m.len() > 8192) {
         let _ = std::fs::rename(&tmp, &dest);
-        prune_cache(&dir, 18);
+        prune_cache(&dir, 24);
         return Some(dest);
     }
-    eprintln!("ffmpeg couldn't save the animated cover ({status}).");
     let _ = std::fs::remove_file(&tmp);
     None
 }
 
-// finds ffmpeg beside the app, on the path, or where the usual installers put it, since an app opened from the finder doesn't see the shell's path
+// optional desktop fallback for rare non-h.264 streams, never required for normal animated covers
+#[cfg(not(target_os = "android"))]
 pub fn ffmpeg() -> Option<&'static PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let found = find_ffmpeg();
-            if found.is_none() {
-                eprintln!("Animated covers need ffmpeg, and it isn't installed. Install it (brew install ffmpeg) to see them.");
-            }
-            found
-        })
-        .as_ref()
+    FOUND.get_or_init(find_ffmpeg).as_ref()
 }
 
+#[cfg(not(target_os = "android"))]
 fn find_ffmpeg() -> Option<PathBuf> {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let mut places: Vec<PathBuf> = Vec::new();
@@ -639,14 +1038,14 @@ fn find_ffmpeg() -> Option<PathBuf> {
 
 // on windows a child program would flash a console window without this
 #[cfg(windows)]
-fn quiet(mut command: Command) -> Command {
+fn quiet(mut command: std::process::Command) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     command.creation_flags(0x0800_0000);
     command
 }
 
-#[cfg(not(windows))]
-fn quiet(command: Command) -> Command {
+#[cfg(all(not(windows), not(target_os = "android")))]
+fn quiet(command: std::process::Command) -> std::process::Command {
     command
 }
 
@@ -672,9 +1071,10 @@ fn prune_cache(dir: &std::path::Path, keep: usize) {
 // the soft copy mirrored behind the player, 128px and blurred like the phone's 96px reflection, made fresh every frame so it moves as smoothly as the cover
 const BG_SIZE: u32 = 128;
 const BG_BLUR: usize = 4;
-const FRAME_TIME: Duration = Duration::from_micros(41_667);
+#[cfg(not(target_os = "android"))]
+const FFMPEG_FRAME_TIME: Duration = Duration::from_micros(41_667);
 
-// plays the looping video at 24fps as premultiplied 512x512 rgba in one reused gpu texture (about 1 mb of ram), resting whenever nothing shows it
+// plays the looping video as premultiplied rgba in one reused gpu texture using our pure rust h.264 decoder, resting whenever nothing shows it
 pub struct CanvasPlayer {
     song_id: String,
     width: u32,
@@ -689,8 +1089,9 @@ pub struct CanvasPlayer {
 }
 
 impl CanvasPlayer {
-    pub fn start(song_id: String, clip_path: PathBuf, wake: Wake) -> Self {
-        Self::start_sized(song_id, clip_path, FRAME_SIZE, FRAME_SIZE, wake)
+    pub fn start(song_id: String, clip_path: PathBuf, high_quality: bool, wake: Wake) -> Self {
+        let side = if high_quality { FRAME_SIZE_HQ } else { FRAME_SIZE_LQ };
+        Self::start_sized(song_id, clip_path, side, side, wake)
     }
 
     // any frame size, cropped from the middle like css object-fit cover, and the soft background copy is only made for square covers
@@ -702,56 +1103,12 @@ impl CanvasPlayer {
         let latest_bg: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let (stop_bg, visible_bg, wants_bg, frames, bgs) = (stop.clone(), visible.clone(), background.clone(), latest.clone(), latest_bg.clone());
         let _ = std::thread::Builder::new().name("mochy-canvas".into()).spawn(move || {
-            let Some(ffmpeg) = ffmpeg() else { return };
-            // frames are paced here rather than by ffmpeg, so a pause doesn't make the clip race to catch up afterwards
-            let Ok(mut child) = quiet(Command::new(ffmpeg))
-                .args(["-loglevel", "error", "-stream_loop", "-1", "-i"])
-                .arg(&clip_path)
-                .args(["-an", "-vf", &format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=24"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
+            if let Some(mut decoder) = PureH264Loop::open(&clip_path) {
+                run_pure_h264(&mut decoder, width, height, &stop_bg, &visible_bg, &wants_bg, &frames, &bgs, &wake);
                 return;
-            };
-            let Some(mut out) = child.stdout.take() else {
-                let _ = child.kill();
-                return;
-            };
-            let square = width == FRAME_SIZE && height == FRAME_SIZE;
-            let mut buf = vec![0u8; (width * height * 4) as usize];
-            let mut due = std::time::Instant::now();
-            while !stop_bg.load(Ordering::Relaxed) {
-                // nothing on screen shows it, so ffmpeg waits on the full pipe and no cpu is spent
-                if !visible_bg.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(120));
-                    due = std::time::Instant::now();
-                    continue;
-                }
-                if out.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                // video frames are opaque, so they're already premultiplied
-                if square && wants_bg.load(Ordering::Relaxed) {
-                    if let Ok(mut slot) = bgs.lock() {
-                        *slot = Some(soft_copy(&buf));
-                    }
-                }
-                if let Ok(mut slot) = frames.lock() {
-                    *slot = Some(buf.clone());
-                }
-                wake();
-                due += FRAME_TIME;
-                let now = std::time::Instant::now();
-                if due > now {
-                    std::thread::sleep(due - now);
-                } else {
-                    due = now;
-                }
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(not(target_os = "android"))]
+            run_ffmpeg_pipe(&clip_path, width, height, &stop_bg, &visible_bg, &wants_bg, &frames, &bgs, &wake);
         });
         Self { song_id, width, height, stop, visible, background, latest, latest_bg, texture: None, bg_texture: None }
     }
@@ -770,7 +1127,7 @@ impl CanvasPlayer {
         self.background.store(on, Ordering::Relaxed);
     }
 
-    // uploads any newly decoded frame into the single reused gpu texture and returns its ImageId
+    // uploads any newly decoded frame into the single reused gpu texture
     pub fn upload(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Option<ImageId> {
         let frame = self.latest.lock().ok().and_then(|mut s| s.take());
         if let Some(rgba) = frame {
@@ -815,24 +1172,137 @@ impl Drop for CanvasPlayer {
     }
 }
 
-// a 512px frame shrunk to 128px by averaging 4x4 blocks, then box-blurred twice, close to a gaussian and far cheaper than blurring on the gpu each frame
-fn soft_copy(frame: &[u8]) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn run_pure_h264(
+    decoder: &mut PureH264Loop,
+    width: u32,
+    height: u32,
+    stop: &AtomicBool,
+    visible: &AtomicBool,
+    wants_bg: &AtomicBool,
+    frames: &Mutex<Option<Vec<u8>>>,
+    bgs: &Mutex<Option<Vec<u8>>>,
+    wake: &Wake,
+) {
+    let square = width == height;
+    let frame_time = decoder.frame_time();
+    let mut buf = vec![0u8; (width * height * 4) as usize];
+    let mut due = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if !visible.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(120));
+            due = Instant::now();
+            continue;
+        }
+        let Some(frame) = decoder.next_frame() else { break };
+        video::yuv_to_rgba_cover(&frame, width, height, &mut buf);
+        if square && wants_bg.load(Ordering::Relaxed) {
+            if let Ok(mut slot) = bgs.lock() {
+                *slot = Some(soft_copy(&buf, width, height));
+            }
+        }
+        if let Ok(mut slot) = frames.lock() {
+            *slot = Some(buf.clone());
+        }
+        wake();
+        due += frame_time;
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        } else {
+            due = now;
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(clippy::too_many_arguments)]
+fn run_ffmpeg_pipe(
+    clip_path: &PathBuf,
+    width: u32,
+    height: u32,
+    stop: &AtomicBool,
+    visible: &AtomicBool,
+    wants_bg: &AtomicBool,
+    frames: &Mutex<Option<Vec<u8>>>,
+    bgs: &Mutex<Option<Vec<u8>>>,
+    wake: &Wake,
+) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let Ok(mut child) = quiet(Command::new(ffmpeg))
+        .args(["-loglevel", "error", "-stream_loop", "-1", "-i"])
+        .arg(clip_path)
+        .args(["-an", "-vf", &format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=24"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let Some(mut out) = child.stdout.take() else {
+        let _ = child.kill();
+        return;
+    };
+    let square = width == height;
+    let mut buf = vec![0u8; (width * height * 4) as usize];
+    let mut due = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if !visible.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(120));
+            due = Instant::now();
+            continue;
+        }
+        if out.read_exact(&mut buf).is_err() {
+            break;
+        }
+        if square && wants_bg.load(Ordering::Relaxed) {
+            if let Ok(mut slot) = bgs.lock() {
+                *slot = Some(soft_copy(&buf, width, height));
+            }
+        }
+        if let Ok(mut slot) = frames.lock() {
+            *slot = Some(buf.clone());
+        }
+        wake();
+        due += FFMPEG_FRAME_TIME;
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        } else {
+            due = now;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// shrinks any decoded cover frame to 128px and box blurs it twice for the soft reflection behind the player
+pub(crate) fn soft_copy(frame: &[u8], width: u32, height: u32) -> Vec<u8> {
     let n = BG_SIZE as usize;
-    let step = FRAME_SIZE as usize / n;
+    let (w, h) = (width as usize, height as usize);
     let mut small = vec![0f32; n * n * 3];
     for y in 0..n {
+        let sy0 = y * h / n;
+        let sy1 = ((y + 1) * h / n).max(sy0 + 1).min(h);
         for x in 0..n {
+            let sx0 = x * w / n;
+            let sx1 = ((x + 1) * w / n).max(sx0 + 1).min(w);
             let mut sum = [0u32; 3];
-            for dy in 0..step {
-                let row = ((y * step + dy) * FRAME_SIZE as usize + x * step) * 4;
-                for dx in 0..step {
-                    let p = row + dx * 4;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let row = sy * w * 4;
+                for sx in sx0..sx1 {
+                    let p = row + sx * 4;
                     sum[0] += frame[p] as u32;
                     sum[1] += frame[p + 1] as u32;
                     sum[2] += frame[p + 2] as u32;
+                    count += 1;
                 }
             }
-            let k = (step * step) as f32;
+            let k = count.max(1) as f32;
             let o = (y * n + x) * 3;
             small[o] = sum[0] as f32 / k;
             small[o + 1] = sum[1] as f32 / k;
@@ -874,69 +1344,168 @@ fn box_blur(src: &[f32], n: usize, r: usize) -> Vec<f32> {
     out
 }
 
+fn cache_get<T: Clone>(cell: &OnceLock<Mutex<HashMap<String, (Option<T>, Instant)>>>, key: &str) -> Option<Option<T>> {
+    let map = cell.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = map.lock().ok()?;
+    let (val, expires) = guard.get(key)?;
+    (Instant::now() < *expires).then(|| val.clone())
+}
+
+fn cache_put<T: Clone>(cell: &OnceLock<Mutex<HashMap<String, (Option<T>, Instant)>>>, key: String, val: Option<T>) {
+    let map = cell.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let ttl = if val.is_some() { HIT_TTL } else { MISS_TTL };
+        guard.insert(key, (val, Instant::now() + ttl));
+    }
+}
+
+// strips brackets, featured credits and video tags from youtube titles like the phone does
 fn clean_song_title(raw: &str) -> String {
     let mut s = raw.trim().to_string();
-    for (open, close) in [('(', ')'), ('[', ']')] {
-        while let (Some(a), Some(b)) = (s.find(open), s.find(close)) {
-            if b > a {
-                let inner = s[a + 1..b].to_lowercase();
-                if inner.contains("feat") || inner.contains("official") || inner.contains("video") || inner.contains("audio") || inner.contains("lyrics") || inner.contains("remaster") {
-                    s.replace_range(a..=b, "");
-                    continue;
-                }
-            }
+    while let (Some(a), Some(b)) = (s.find('['), s.find(']')) {
+        if b > a {
+            s.replace_range(a..=b, " ");
+        } else {
             break;
         }
     }
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut search_from = 0usize;
+    while let Some(rel_a) = s[search_from..].find('(') {
+        let a = search_from + rel_a;
+        let Some(rel_b) = s[a + 1..].find(')') else { break };
+        let b = a + 1 + rel_b;
+        let inner = s[a + 1..b].trim().to_lowercase();
+        let drop_it = inner.starts_with("feat")
+            || inner.starts_with("ft.")
+            || inner.starts_with("ft ")
+            || inner.starts_with("with ")
+            || ["official", "music video", "video", "mv", "lyric", "audio", "visualizer", "live", "remaster", "version", "edit", "mix", "remix"]
+                .iter()
+                .any(|w| inner.contains(w));
+        if drop_it {
+            s.replace_range(a..=b, " ");
+            search_from = a;
+        } else {
+            search_from = b + 1;
+        }
+    }
+    for sep in [" - ", " – ", " — "] {
+        if let Some(pos) = s.find(sep) {
+            let tail = s[pos + sep.len()..].to_lowercase();
+            if ["official", "music video", "video", "mv", "lyric", "audio", "visualizer", "live", "remaster", "version", "edit", "mix", "remix"]
+                .iter()
+                .any(|w| tail.contains(w))
+            {
+                s.truncate(pos);
+                break;
+            }
+        }
+    }
+    s.trim_matches('-').split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+// keeps only the lead artist name before commas, features or separators
 fn clean_artist_name(raw: &str) -> String {
-    raw.split([',', '&', '·']).next().unwrap_or(raw).trim().to_string()
+    let mut cut = raw.len();
+    for sep in [",", "&", "·", "×", " x ", " X ", " feat.", " feat ", " ft.", " ft ", " featuring ", " with "] {
+        if let Some(pos) = raw.to_lowercase().find(&sep.to_lowercase()) {
+            cut = cut.min(pos);
+        }
+    }
+    raw[..cut].split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn norm(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+// folds accents and punctuation away so accented and plain spellings match
+fn fold(s: &str) -> String {
+    s.nfkd().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-fn same_song(a: &str, b: &str) -> bool {
-    let (na, nb) = (norm(a), norm(b));
-    !na.is_empty() && !nb.is_empty() && (na == nb || na.contains(&nb) || nb.contains(&na))
+// strips brackets, parentheses and dash tails down to the bare title
+fn title_key(title: &str) -> String {
+    let mut s = title.to_string();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        while let Some(a) = s.find(open) {
+            let Some(rel_b) = s[a + 1..].find(close) else { break };
+            s.replace_range(a..=a + 1 + rel_b, " ");
+        }
+    }
+    for sep in [" - ", " – ", " — "] {
+        if let Some(pos) = s.find(sep) {
+            s.truncate(pos);
+        }
+    }
+    fold(&s)
 }
 
-fn same_artist(a: &str, b: &str) -> bool {
-    let (na, nb) = (norm(a), norm(b));
-    !na.is_empty() && !nb.is_empty() && (na == nb || na.contains(&nb) || nb.contains(&na))
+// a live, remix or other take only matches when the wanted song names that kind of take too
+fn has_other_take(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("sped up") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "live" | "remix" | "instrumental" | "acoustic" | "karaoke" | "slowed" | "nightcore" | "8d" | "demo" | "inst"))
+}
+
+fn same_song(candidate: &str, wanted: &str) -> bool {
+    let key = title_key(candidate);
+    if key.is_empty() || key != title_key(wanted) {
+        return false;
+    }
+    !has_other_take(candidate) || has_other_take(wanted)
+}
+
+fn same_album(candidate: &str, wanted: &str) -> bool {
+    let (a, b) = (title_key(candidate), title_key(wanted));
+    !a.is_empty() && !b.is_empty() && (a == b || a.contains(&b) || b.contains(&a))
+}
+
+fn same_artist(candidate: &str, wanted: &str) -> bool {
+    let (a, b) = (fold(candidate), fold(wanted));
+    !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a))
+}
+
+fn close_duration(candidate_secs: Option<f64>, wanted_secs: Option<i64>) -> bool {
+    let (Some(c), Some(w)) = (candidate_secs, wanted_secs) else { return true };
+    if c <= 0.0 || w <= 0 {
+        return true;
+    }
+    (c - w as f64).abs() <= DURATION_TOLERANCE_SECS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const MASTER: &str = "https://mvod.itunes.apple.com/itunes-assets/x/P123.m3u8";
-    const LIST: &str = "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=11000000,CODECS=\"hvc1.2.4.L150.B0\",RESOLUTION=2160x2160,FRAME-RATE=29.970\nP123_2160.m3u8\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=4000000,AVERAGE-BANDWIDTH=3500000,CODECS=\"avc1.640028\",RESOLUTION=1080x1080\nP123_1080.m3u8\n\
-        #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=90000,CODECS=\"avc1.640028\",RESOLUTION=1080x1080,URI=\"iframe.m3u8\"\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS=\"avc1.64001f\",RESOLUTION=720x720\nP123_720.m3u8\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=600000,CODECS=\"avc1.64001e\",RESOLUTION=480x480\n/abs/P123_480.m3u8\n";
-
     #[test]
-    fn picks_the_smallest_h264_stream_that_covers_the_cover() {
-        assert_eq!(pick_variant(MASTER, LIST, 512).as_deref(), Some("https://mvod.itunes.apple.com/itunes-assets/x/P123_720.m3u8"));
-        assert_eq!(pick_variant(MASTER, LIST, 400).as_deref(), Some("https://mvod.itunes.apple.com/abs/P123_480.m3u8"));
-        // nothing is big enough, so the biggest h.264 one wins over the 4k hevc
-        assert_eq!(pick_variant(MASTER, LIST, 3000).as_deref(), Some("https://mvod.itunes.apple.com/itunes-assets/x/P123_1080.m3u8"));
-        assert_eq!(pick_variant(MASTER, "not a playlist", 512), None);
+    fn canvas_match_follows_phone_rules() {
+        assert!(same_song("Blinding Lights", "Blinding Lights (Official Audio)"));
+        assert!(same_song("Blinding Lights - Radio Edit", "Blinding Lights"));
+        assert!(!same_song("Blinding Lights (Remix)", "Blinding Lights"));
+        assert!(same_song("Blinding Lights (Remix)", "Blinding Lights (Remix)"));
+        assert!(!same_song("After Hours", "Blinding Lights"));
+        assert!(same_artist("Beyoncé", "Beyonce"));
+        assert!(same_artist("AC/DC", "acdc"));
+        assert!(close_duration(Some(200.0), Some(202)));
+        assert!(!close_duration(Some(216.0), Some(200)));
+        assert!(close_duration(None, Some(200)));
     }
 
     #[test]
-    fn reads_hls_attributes_with_commas_in_quotes() {
-        let attrs = "BANDWIDTH=4000000,AVERAGE-BANDWIDTH=3500000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1080x1080";
-        assert_eq!(hls_attr(attrs, "BANDWIDTH"), Some("4000000"));
-        assert_eq!(hls_attr(attrs, "CODECS"), Some("avc1.640028,mp4a.40.2"));
-        assert_eq!(hls_attr(attrs, "RESOLUTION"), Some("1080x1080"));
-        assert_eq!(hls_attr(attrs, "FRAME-RATE"), None);
+    fn cleans_titles_and_artists_like_the_phone() {
+        assert_eq!(clean_song_title("Blinding Lights (Official Music Video) [4K]"), "Blinding Lights");
+        assert_eq!(clean_song_title("Die For You (feat. Ariana Grande)"), "Die For You");
+        assert_eq!(clean_artist_name("The Weeknd & Ariana Grande"), "The Weeknd");
+        assert_eq!(clean_artist_name("The Weeknd · 2020"), "The Weeknd");
+    }
+
+    #[test]
+    fn apple_art_format_keeps_png_for_logos() {
+        let tpl = "https://is1-ssl.mzstatic.com/image/thumb/x/{w}x{h}bb.jpg";
+        assert_eq!(apple_art_format(tpl, 600, 200, "png"), "https://is1-ssl.mzstatic.com/image/thumb/x/600x200bb.png");
+        assert_eq!(apple_art_format(tpl, 900, 236, "webp"), "https://is1-ssl.mzstatic.com/image/thumb/x/900x236bb.webp");
+        assert_eq!(apple_art(tpl, 600, 200), "https://is1-ssl.mzstatic.com/image/thumb/x/600x200bb.jpg");
     }
 
     #[test]
@@ -949,5 +1518,57 @@ mod tests {
     fn running_box_blur_keeps_a_flat_colour_flat() {
         let flat = vec![100.0f32; 16 * 16 * 3];
         assert!(box_blur(&flat, 16, 4).iter().all(|v| (v - 100.0).abs() < 0.01));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_apple_cover_and_artist_banner_decode_in_pure_rust() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let http = reqwest::Client::new();
+        rt.block_on(async {
+            let t0 = Instant::now();
+            let tok_res = fetch_apple_web_token(&http).await;
+            println!("token fetched: {} in {:.2}s", tok_res.is_some(), t0.elapsed().as_secs_f32());
+            let song_url = lookup_canvas_url(&http, "Blinding Lights", "The Weeknd", Some("After Hours"), Some(200)).await.expect("blinding lights cover url");
+            println!("song_url = {song_url} in {:.2}s", t0.elapsed().as_secs_f32());
+            let dest = std::env::temp_dir().join("mochy_live_song_test.mp4");
+            let _ = std::fs::remove_file(&dest);
+            let playable = video::download_mp4(&http, &song_url, &dest, 512, 12.0).await.expect("download song mp4");
+            assert!(playable, "song mp4 should parse for pure rust h.264");
+            let mut loop_dec = PureH264Loop::open(&dest).expect("open pure h264 song");
+            let t0 = Instant::now();
+            let mut rgba = vec![0u8; 512 * 512 * 4];
+            let mut count = 0;
+            for _ in 0..10 {
+                let frame = loop_dec.next_frame().expect("decode song frame");
+                video::yuv_to_rgba_cover(&frame, 512, 512, &mut rgba);
+                count += 1;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / count as f64;
+            println!("song cover decoded {count} frames at {:.1} ms/frame ({:?} target)", ms, loop_dec.frame_time());
+            assert!(rgba.iter().any(|&b| b != 0 && b != 255));
+            let _ = std::fs::remove_file(&dest);
+
+            let editorial = lookup_artist_editorial(&http, "Billie Eilish").await.expect("billie eilish editorial");
+            let art_url = editorial.preferred_video().expect("billie eilish motion video");
+            assert!(editorial.preview_frame.is_some(), "should include preview frame");
+            let adest = std::env::temp_dir().join("mochy_live_artist_test.mp4");
+            let _ = std::fs::remove_file(&adest);
+            let aplayable = video::download_mp4(&http, art_url, &adest, 540, 12.0).await.expect("download artist mp4");
+            assert!(aplayable, "artist mp4 should parse for pure rust h.264");
+            let mut aloop = PureH264Loop::open(&adest).expect("open pure h264 artist");
+            let t1 = Instant::now();
+            let mut argba = vec![0u8; 960 * 540 * 4];
+            let mut acount = 0;
+            for _ in 0..10 {
+                let frame = aloop.next_frame().expect("decode artist frame");
+                video::yuv_to_rgba_cover(&frame, 960, 540, &mut argba);
+                acount += 1;
+            }
+            let ams = t1.elapsed().as_secs_f64() * 1000.0 / acount as f64;
+            println!("artist banner decoded {acount} frames at {:.1} ms/frame ({:?} target)", ams, aloop.frame_time());
+            assert!(argba.iter().any(|&b| b != 0 && b != 255));
+            let _ = std::fs::remove_file(&adest);
+        });
     }
 }

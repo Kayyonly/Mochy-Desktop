@@ -122,6 +122,8 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Lyrics text size", keywords: "scale size font", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Romanise lyrics", keywords: "romaji korean hangul pinyin", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Apple Music animated covers", keywords: "animated covers apple music tidal motion canvas moving background mirror", cat: Category::NowPlaying, sub: None },
+    SearchEntry { title: "High quality animated covers", keywords: "sharpest best quality hd animated covers motion canvas", cat: Category::NowPlaying, sub: None },
+    SearchEntry { title: "YouTube video background", keywords: "youtube video music video cover mv", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Distance blur", keywords: "lyrics blur", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "High quality bloom", keywords: "glow bloom lyrics", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Data saver", keywords: "bandwidth low", cat: Category::Behavior, sub: None },
@@ -289,6 +291,16 @@ pub(crate) fn romanize_enabled(s: &AppSettings) -> bool {
 // covers move unless they're switched off or data saver is on, the way the phone keeps them still to save data
 pub(crate) fn animated_covers_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["nowPlaying", "animatedCovers"], true) && !pref_bool(s, &["behavior", "dataSaver"], false)
+}
+
+// sharpest animated cover quality is on by default unless turned off or data saver is active
+pub(crate) fn canvas_high_quality(s: &AppSettings) -> bool {
+    pref_bool(s, &["nowPlaying", "canvasBestQuality"], true) && !pref_bool(s, &["behavior", "dataSaver"], false)
+}
+
+// youtube music video playback in the player cover, toggled from the player sheet or settings
+pub(crate) fn yt_video_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["nowPlaying", "ytVideoBackground"], false) && !pref_bool(s, &["behavior", "dataSaver"], false)
 }
 
 pub(crate) fn onboarding_completed(s: &AppSettings) -> bool {

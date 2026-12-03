@@ -144,6 +144,10 @@ pub struct Shell {
     pub(crate) canvas_image: Option<crate::gfx::ImageId>,
     // a small blurred copy of the canvas's newest frame, mirrored to the right of the cover behind the player
     pub(crate) canvas_bg: Option<crate::gfx::ImageId>,
+    // live youtube music video synced to the audio playhead and its eased edge colors for the player backdrop
+    yt_video: Option<crate::video::YoutubeVideoPlayer>,
+    pub(crate) yt_video_image: Option<crate::gfx::ImageId>,
+    yt_ambient: player::VideoAmbient,
     col_canvas: Option<crate::canvas::CanvasPlayer>,
     col_canvas_image: Option<crate::gfx::ImageId>,
     wake: Wake,
@@ -175,6 +179,7 @@ pub struct Shell {
     artist_from: Option<Rect>,
     artist_canvas: Option<crate::canvas::CanvasPlayer>,
     artist_canvas_image: Option<crate::gfx::ImageId>,
+    artist_banner_visible: bool,
     backend: Backend,
     images: Images,
 }
@@ -291,6 +296,9 @@ impl Shell {
             canvas: None,
             canvas_image: None,
             canvas_bg: None,
+            yt_video: None,
+            yt_video_image: None,
+            yt_ambient: player::VideoAmbient::default(),
             col_canvas: None,
             col_canvas_image: None,
             wake,
@@ -317,6 +325,7 @@ impl Shell {
             artist_from: None,
             artist_canvas: None,
             artist_canvas_image: None,
+            artist_banner_visible: true,
             backend,
             images: Images::default(),
         })
@@ -421,7 +430,8 @@ impl Shell {
                             self.canvas_bg = None;
                         }
                         if let Some(path) = clip {
-                            self.canvas = Some(crate::canvas::CanvasPlayer::start(song_id, path, self.wake.clone()));
+                            let hq = settings_prefs::canvas_high_quality(&self.settings);
+                            self.canvas = Some(crate::canvas::CanvasPlayer::start(song_id, path, hq, self.wake.clone()));
                         }
                     }
                 }
@@ -433,33 +443,49 @@ impl Shell {
                             self.col_canvas_image = None;
                         }
                         if let Some(path) = clip {
-                            self.col_canvas = Some(crate::canvas::CanvasPlayer::start(key, path, self.wake.clone()));
+                            let hq = settings_prefs::canvas_high_quality(&self.settings);
+                            self.col_canvas = Some(crate::canvas::CanvasPlayer::start(key, path, hq, self.wake.clone()));
                         }
                     }
                 }
                 Reply::ArtistClip { id, clip } => {
-                    if self.artist.as_ref().is_some_and(|a| a.id == id) {
+                    if self.artist.as_ref().is_some_and(|a| a.id == id) && settings_prefs::animated_covers_enabled(&self.settings) {
                         if let Some(old) = self.artist_canvas.take() {
                             old.dispose(renderer);
                         }
                         self.artist_canvas_image = None;
                         if let Some(path) = clip {
-                            self.artist_canvas = Some(crate::canvas::CanvasPlayer::start_sized(id, path, 960, 540, self.wake.clone()));
+                            let (bw, bh) = if settings_prefs::canvas_high_quality(&self.settings) { crate::canvas::BANNER_HQ } else { crate::canvas::BANNER_LQ };
+                            self.artist_canvas = Some(crate::canvas::CanvasPlayer::start_sized(id, path, bw, bh, self.wake.clone()));
+                        }
+                    }
+                }
+                Reply::VideoStream { song_id, stream } => {
+                    if self.current.as_ref().is_some_and(|s| s.id == song_id) && settings_prefs::yt_video_enabled(&self.settings) {
+                        if let Some(old) = self.yt_video.take() {
+                            old.dispose(renderer);
+                            self.yt_video_image = None;
+                        }
+                        self.yt_ambient.reset();
+                        if let Some(info) = stream {
+                            let hq = settings_prefs::canvas_high_quality(&self.settings);
+                            self.yt_video = Some(crate::video::YoutubeVideoPlayer::start(song_id, info, hq, self.wake.clone()));
                         }
                     }
                 }
                 other => self.take_reply(other),
             }
         }
-        // the artist's banner moves only while their page shows
-        let artist_showing = self.artist.as_ref().is_some_and(|a| self.artist_canvas.as_ref().is_some_and(|c| c.song_id() == a.id));
+        // the artist's banner moves only while their page and hero are on screen
+        let artist_showing = settings_prefs::animated_covers_enabled(&self.settings)
+            && self.artist.as_ref().is_some_and(|a| self.artist_canvas.as_ref().is_some_and(|c| c.song_id() == a.id));
         if !artist_showing {
             if let Some(old) = self.artist_canvas.take() {
                 old.dispose(renderer);
                 self.artist_canvas_image = None;
             }
         } else if let Some(c) = self.artist_canvas.as_mut() {
-            let visible = !self.hidden && !self.full_open && self.route.is_none();
+            let visible = !self.hidden && !self.full_open && self.route.is_none() && self.artist_banner_visible;
             c.set_visible(visible);
             if visible {
                 self.artist_canvas_image = c.upload(gpu, renderer);
@@ -471,6 +497,28 @@ impl Shell {
             self.images.accept(gpu, renderer, key, pixels);
             uploaded += 1;
         }
+        // manage synced youtube music video playback and edge color adaptation when enabled in the player menu
+        let yt_pos = self.position();
+        let yt_paused = !self.playing();
+        let want_yt = settings_prefs::yt_video_enabled(&self.settings)
+            && self.current.as_ref().is_some_and(|s| self.yt_video.as_ref().is_some_and(|v| v.song_id() == s.id));
+        if !want_yt {
+            if let Some(old) = self.yt_video.take() {
+                old.dispose(renderer);
+                self.yt_video_image = None;
+                self.yt_ambient.reset();
+            }
+        } else if let Some(yt) = self.yt_video.as_mut() {
+            let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden;
+            yt.sync_clock(yt_pos, yt_paused);
+            yt.set_visible(showing);
+            if showing {
+                self.yt_video_image = yt.upload(gpu, renderer);
+                if let Some(edges) = yt.take_edges() {
+                    self.yt_ambient.follow(edges, self.clock_at);
+                }
+            }
+        }
         // stop animated cover if disabled or song changed, otherwise upload its newest decoded frame in place
         let want_canvas = settings_prefs::animated_covers_enabled(&self.settings)
             && self.current.as_ref().is_some_and(|s| self.canvas.as_ref().is_some_and(|c| c.song_id() == s.id));
@@ -481,8 +529,8 @@ impl Shell {
                 self.canvas_bg = None;
             }
         } else if let Some(canvas) = self.canvas.as_mut() {
-            // the player is the only place that shows it, anywhere else the decoder rests
-            let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden;
+            // rest the animated cover while a youtube video is actively drawing frames over it
+            let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden && self.yt_video_image.is_none();
             let behind = settings_prefs::canvas_background_enabled(&self.settings);
             canvas.set_visible(showing);
             canvas.set_background(showing && behind);
@@ -534,8 +582,10 @@ impl Shell {
                     if let Ok(col_data) = &result {
                         if settings_prefs::animated_covers_enabled(&self.settings) {
                             let key = format!("{:?}", id);
+                            let is_album = matches!(id, CollectionId::Album(_));
                             let first = col_data.songs.first().cloned();
-                            self.backend.collection_canvas(key, col_data.title.clone(), col_data.subtitle.clone(), first);
+                            let hq = settings_prefs::canvas_high_quality(&self.settings);
+                            self.backend.collection_canvas(key, col_data.title.clone(), col_data.subtitle.clone(), is_album, first, hq);
                         }
                     }
                     page.loaded = Some(result);
@@ -570,12 +620,28 @@ impl Shell {
                         view.name = data.page.artist.title.clone();
                     }
                     view.loaded = Some(result);
-                    if let (Some(url), true) = (view.video().map(str::to_string), settings_prefs::animated_covers_enabled(&self.settings)) {
-                        self.backend.artist_clip(&id, &url);
+                    let already_playing = self.artist_canvas.as_ref().is_some_and(|c| c.song_id() == id);
+                    if !already_playing {
+                        if let (Some(url), true) = (view.video().map(str::to_string), settings_prefs::animated_covers_enabled(&self.settings)) {
+                            self.backend.artist_clip(&id, &url, settings_prefs::canvas_high_quality(&self.settings));
+                        }
                     }
                 }
             }
-            gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. }) => self.deferred.push(gpu),
+            Reply::ArtistEditorial { id, apple } => {
+                if let Some(view) = self.artist.as_mut().filter(|a| a.id == id) {
+                    if apple.is_some() {
+                        view.apple = apple;
+                    }
+                    let already_playing = self.artist_canvas.as_ref().is_some_and(|c| c.song_id() == id);
+                    if !already_playing {
+                        if let (Some(url), true) = (view.video().map(str::to_string), settings_prefs::animated_covers_enabled(&self.settings)) {
+                            self.backend.artist_clip(&id, &url, settings_prefs::canvas_high_quality(&self.settings));
+                        }
+                    }
+                }
+            }
+            gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => self.deferred.push(gpu),
         }
     }
 
@@ -629,8 +695,11 @@ impl Shell {
     // the window was covered, minimised or shown again, and animated covers rest while nobody can see them
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
-        for canvas in [self.canvas.as_ref(), self.col_canvas.as_ref()].into_iter().flatten() {
+        for canvas in [self.canvas.as_ref(), self.col_canvas.as_ref(), self.artist_canvas.as_ref()].into_iter().flatten() {
             canvas.set_visible(!hidden);
+        }
+        if let Some(yt) = self.yt_video.as_ref() {
+            yt.set_visible(!hidden);
         }
     }
 
@@ -743,6 +812,9 @@ impl Shell {
         self.close_route();
         self.full_open = false;
         self.backend.artist(&id);
+        if !name.trim().is_empty() {
+            self.backend.artist_editorial(&id, &name);
+        }
         self.closing_artist = None;
         self.artist_from = from;
         self.artist = Some(ArtistView::new(id, name));
@@ -1213,7 +1285,9 @@ impl Shell {
         let Some(view) = (if closing { self.closing_artist.take() } else { self.artist.take() }) else { return };
         scene.fill(main, 0.0, Color::BLACK);
         let live = self.artist_canvas_image;
-        let fade = ui.flag(id("artist-canvas-fade"), live.is_some(), if settings_prefs::animations_enabled(&self.settings) { 0.6 } else { 0.0 });
+        self.artist_banner_visible = ui.scroll_offset(id("artist")) < ArtistView::hero_height(main.h);
+        let fade_id = sub(id("artist-canvas-fade"), id(&view.id));
+        let fade = ui.flag(fade_id, live.is_some(), if settings_prefs::animations_enabled(&self.settings) { 0.6 } else { 0.0 });
         let clicked_rect = ui.clicked_rect();
         let (action, picks) = {
             let mut covers = Covers::new(&mut self.images, &self.backend, scale);
@@ -1370,7 +1444,8 @@ impl Shell {
         let playing_id = self.current.as_ref().map(|s| s.id.clone());
         let sounding = self.playing();
         let col_canvas = self.col_canvas_image;
-        let col_canvas_fade = ui.flag(id("col-canvas-fade"), col_canvas.is_some(), if settings_prefs::animations_enabled(&self.settings) { 0.45 } else { 0.0 });
+        let col_key = format!("{:?}", page.opened.id);
+        let col_canvas_fade = ui.flag(sub(id("col-canvas-fade"), id(&col_key)), col_canvas.is_some(), if settings_prefs::animations_enabled(&self.settings) { 0.45 } else { 0.0 });
         let action = {
             let mut covers = Covers::new(&mut self.images, &self.backend, scale);
             page.backdrop(scene, &mut covers, main, theme, col_canvas, col_canvas_fade);

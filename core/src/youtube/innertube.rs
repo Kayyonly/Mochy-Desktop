@@ -1333,6 +1333,147 @@ impl InnerTube {
         Some((info, size, init_end))
     }
 
+    // finds the official music video id matching a song, or returns its own id when it already is a video
+    pub async fn find_music_video_id(&self, song: &SongItem) -> Option<String> {
+        if song.is_video() {
+            return Some(song.id.clone());
+        }
+        let artist = song.artist_names();
+        if song.title.trim().is_empty() || artist.trim().is_empty() {
+            return None;
+        }
+        let found = self.search(&format!("{} {}", song.title, artist), "videos").await.ok()?;
+        let want_title = fold_match(&song.title);
+        let want_artists: Vec<String> = split_artists(&artist);
+        let matches_song = |cand: &SongItem| {
+            let ct = fold_match(&cand.title);
+            let title_ok = !want_title.is_empty() && !ct.is_empty() && (ct.contains(&want_title) || want_title.contains(&ct));
+            if !title_ok {
+                return false;
+            }
+            let cand_artists: Vec<String> = cand.artists.iter().flat_map(|a| split_artists(&a.name)).collect();
+            want_artists.iter().any(|wa| {
+                cand_artists.iter().any(|ca| ca.contains(wa.as_str()) || wa.contains(ca.as_str()))
+            })
+        };
+        let omv = found
+            .items
+            .iter()
+            .filter_map(YTItem::song)
+            .find(|c| c.music_video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_OMV") && matches_song(c));
+        if let Some(m) = omv {
+            return Some(m.id.clone());
+        }
+        found
+            .items
+            .iter()
+            .filter_map(YTItem::song)
+            .find(|c| matches_song(c))
+            .map(|c| c.id.clone())
+    }
+
+    // resolves an adaptive h.264 mp4 video stream for pure rust playback in the player cover
+    pub async fn video_stream(&self, video_id: &str, high_quality: bool) -> Result<VideoStreamInfo, String> {
+        self.ensure_visitor_data().await;
+        let max_height = if high_quality { 720 } else { 480 };
+        let clients = [YouTubeClient::VISION_OS, YouTubeClient::IPAD_OS];
+        for client in &clients {
+            let mut answer = self.player(client, video_id).await;
+            if matches!(&answer, Err(reason) if reason.contains("not a bot")) {
+                self.reset_visitor_data().await;
+                self.ensure_visitor_data().await;
+                answer = self.player(client, video_id).await;
+            }
+            let Ok(response) = answer else { continue };
+            let Some(picked) = self.pick_video_stream(&response, client, video_id, max_height) else { continue };
+            if self.serves_whole_url(&picked.url, &picked.headers, picked.content_length).await {
+                return Ok(picked);
+            }
+        }
+        Err("Couldn't find a playable H.264 video stream.".into())
+    }
+
+    fn pick_video_stream(
+        &self,
+        response: &Json,
+        client: &YouTubeClient,
+        video_id: &str,
+        max_height: u32,
+    ) -> Option<VideoStreamInfo> {
+        let formats = response.get("streamingData").get("adaptiveFormats").array();
+        let mut h264: Vec<(u32, u32, Json)> = formats
+            .into_iter()
+            .filter_map(|f| {
+                let mime = f.get("mimeType").string()?;
+                if !mime.starts_with("video/mp4") || !mime.contains("avc1") {
+                    return None;
+                }
+                let _url = f.get("url").string()?;
+                let h = f.get("height").int().and_then(|v| u32::try_from(v).ok())?;
+                let br = f.get("bitrate").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                (h >= 240).then_some((h, br, f))
+            })
+            .collect();
+        if h264.is_empty() {
+            return None;
+        }
+        // prefer the sharpest stream up to max_height, falling back to the smallest available above it
+        h264.sort_by_key(|(h, br, _)| (*h, *br));
+        let chosen = h264
+            .iter()
+            .rev()
+            .find(|(h, _, _)| *h <= max_height)
+            .or_else(|| h264.first())?;
+        let f = &chosen.2;
+        let url = f.get("url").string()?;
+        let width = f.get("width").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        let height = chosen.0;
+        let fps = f.get("fps").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(30);
+        let range = |name: &str| -> Option<(u64, u64)> {
+            let obj = f.get(name);
+            let s = obj.get("start").int().and_then(|v| u64::try_from(v).ok())?;
+            let e = obj.get("end").int().and_then(|v| u64::try_from(v).ok())?;
+            (e >= s).then_some((s, e))
+        };
+        let duration = f
+            .get("approxDurationMs")
+            .double()
+            .map(|ms| ms / 1000.0)
+            .or_else(|| response.get("videoDetails").get("lengthSeconds").double());
+        Some(VideoStreamInfo {
+            video_id: video_id.to_string(),
+            url,
+            headers: client.stream_headers(),
+            width,
+            height,
+            fps,
+            init_range: range("initRange"),
+            index_range: range("indexRange"),
+            content_length: f.get("contentLength").int().and_then(|v| u64::try_from(v).ok()),
+            duration,
+        })
+    }
+
+    // checks that a stream url serves bytes near the end instead of cutting off after the first megabyte
+    async fn serves_whole_url(&self, url: &str, headers: &HashMap<String, String>, size: Option<u64>) -> bool {
+        let (byte, size_known) = match size {
+            Some(s) if s > 1 => (s - 1, true),
+            _ => (2 * 1024 * 1024, false),
+        };
+        let mut req = self
+            .http
+            .get(url)
+            .header("Range", format!("bytes={byte}-{byte}"))
+            .timeout(Duration::from_secs(8));
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        match req.send().await {
+            Ok(resp) => resp.status().is_success() || (!size_known && resp.status().as_u16() == 416),
+            Err(_) => false,
+        }
+    }
+
     pub async fn transcript(&self, video_id: &str) -> Result<Option<String>, String> {
         let mut raw = vec![0x0au8, 0x0bu8];
         raw.extend_from_slice(video_id.as_bytes());
@@ -1683,4 +1824,42 @@ impl InnerTube {
             index: None,
         })
     }
+}
+
+// strips bracketed tags like official video and folds case for loose title matching
+fn fold_match(raw: &str) -> String {
+    let mut s = raw.to_lowercase();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        while let (Some(a), Some(b)) = (s.find(open), s.find(close)) {
+            if b > a {
+                s.replace_range(a..=b, " ");
+            } else {
+                break;
+            }
+        }
+    }
+    s.chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn split_artists(raw: &str) -> Vec<String> {
+    let lower = raw
+        .to_lowercase()
+        .replace(" feat. ", ",")
+        .replace(" feat ", ",")
+        .replace(" ft. ", ",")
+        .replace(" ft ", ",")
+        .replace(" featuring ", ",")
+        .replace(" & ", ",")
+        .replace(" x ", ",")
+        .replace('×', ",");
+    lower
+        .split(',')
+        .map(fold_match)
+        .filter(|s| !s.is_empty())
+        .collect()
 }

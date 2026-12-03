@@ -13,6 +13,7 @@ mod shell;
 mod theme;
 mod transport;
 mod ui;
+mod video;
 mod widgets;
 
 use std::sync::{Arc, Mutex};
