@@ -16,6 +16,7 @@ mod scene;
 mod schedule;
 mod text;
 
+pub use blur::BlurQuality;
 #[allow(unused_imports)]
 pub use geom::{Color, Rect};
 #[allow(unused_imports)]

@@ -1,6 +1,7 @@
 // typed access to AppSettings and its shared prefs json, so saved settings keep the same shape they always had
 
 use crate::audio::eq::{Band, BandKind, EqSettings};
+use crate::gfx::BlurQuality;
 use mochy_core::library::AppSettings;
 use serde_json::{json, Value};
 
@@ -129,6 +130,7 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Auto-advance Home hero", keywords: "hero carousel", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Animated ambient backdrop", keywords: "background colors", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Blur", keywords: "glass frosted", cat: Category::Appearance, sub: None },
+    SearchEntry { title: "Blur quality", keywords: "blur ultra low high gpu smooth blocky", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Animations", keywords: "motion springs", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Storage & backups", keywords: "cache export import json", cat: Category::Storage, sub: None },
     SearchEntry { title: "Device integration", keywords: "phone pair remote sync", cat: Category::Devices, sub: None },
@@ -261,6 +263,15 @@ pub(crate) fn blur_enabled(s: &AppSettings) -> bool {
 
 pub(crate) fn element_blur_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["appearance", "elementBlur"], true)
+}
+
+// ultra low stays the default since it's what the intel macs can afford every frame
+pub(crate) fn blur_quality(s: &AppSettings) -> BlurQuality {
+    match pref_str(s, &["appearance", "blurQuality"], "ultraLow") {
+        "high" => BlurQuality::High,
+        "low" => BlurQuality::Low,
+        _ => BlurQuality::UltraLow,
+    }
 }
 
 pub(crate) fn animations_enabled(s: &AppSettings) -> bool {

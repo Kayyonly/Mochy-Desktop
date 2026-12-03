@@ -715,6 +715,8 @@ impl Shell {
 
     pub fn end_frame(&mut self, renderer: &mut Renderer) {
         self.images.end_frame(renderer);
+        // picked up from the next frame, so a change in settings shows right away
+        renderer.blur_quality = settings_prefs::blur_quality(&self.settings);
     }
 
     // what pill.rs and pane.rs ask for covers through

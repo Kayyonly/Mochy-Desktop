@@ -199,6 +199,7 @@ pub struct Renderer {
     passes: Vec<Pass>,
     draws: Vec<Draw>,
     pub last_stats: RenderStats,
+    pub blur_quality: blur::BlurQuality,
 }
 
 impl Renderer {
@@ -225,6 +226,7 @@ impl Renderer {
             passes: Vec::new(),
             draws: Vec::new(),
             last_stats: RenderStats::default(),
+            blur_quality: blur::BlurQuality::default(),
         }
     }
 
@@ -609,9 +611,9 @@ impl Renderer {
             return;
         }
         // rounded the way the blur cache rounds, at the coarsest resolution the blur reaches
-        let coarsest = blur::glass_downscale(radius, false) as f32;
+        let coarsest = self.blur_quality.finer(blur::glass_downscale(radius, false)) as f32;
         let max_radius = if radius > 0.5 { blur::quantize(radius / coarsest) * coarsest } else { 0.0 };
-        let plan = BandPlan::new(length, max_radius, ramp, false);
+        let plan = BandPlan::new(length, max_radius, ramp, false, self.blur_quality);
         let mask = b.mask.map(|m| scale_mask(m, scale));
         let along = |a: f32, z: f32| {
             if across {
@@ -675,7 +677,7 @@ impl Renderer {
     // a full gaussian, shrink to the right resolution (thresholding for bloom on the way), then across and down
     fn blur(&mut self, gpu: &Gpu, src: Img, radius: f32, threshold: f32) -> Img {
         let sigma = blur::sigma_for(radius);
-        let extra = ((blur::downscale_for(radius) as f32 / src.k()).round().max(1.0) as u32).next_power_of_two();
+        let extra = ((blur::downscale_for(radius, self.blur_quality) as f32 / src.k()).round().max(1.0) as u32).next_power_of_two();
         let mut img = src;
         let mut downsampled = false;
         let first = extra.min(8);

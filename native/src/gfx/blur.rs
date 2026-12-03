@@ -35,9 +35,25 @@ pub(crate) fn glass_downscale(radius: f32, low: bool) -> u32 {
     }
 }
 
+// how sharp blurs are worked out, ultra low is the cheap blocky steps and each level up shrinks half as much for four times the gpu work
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlurQuality {
+    #[default]
+    UltraLow = 0,
+    Low = 1,
+    High = 2,
+}
+
+impl BlurQuality {
+    // the shrink step this quality works at, given the one ultra low would use
+    pub(crate) fn finer(self, k: u32) -> u32 {
+        (k >> self as u32).max(1)
+    }
+}
+
 // the resolution step for a plain blur, starting from glass_downscale and stepping further if sigma still outgrows the kernel
-pub(crate) fn downscale_for(radius: f32) -> u32 {
-    let mut k = glass_downscale(radius, false);
+pub(crate) fn downscale_for(radius: f32, quality: BlurQuality) -> u32 {
+    let mut k = quality.finer(glass_downscale(radius, false));
     while sigma_for(radius) / k as f32 > MAX_SIGMA && k < 16 {
         k *= 2;
     }
@@ -109,10 +125,19 @@ mod tests {
 
     #[test]
     fn wide_blurs_drop_resolution() {
-        assert_eq!(downscale_for(8.0), 1);
-        assert_eq!(downscale_for(16.0), 2);
-        assert_eq!(downscale_for(32.0), 4);
-        assert_eq!(downscale_for(64.0), 8);
-        assert!(sigma_for(400.0) / downscale_for(400.0) as f32 <= MAX_SIGMA);
+        let q = BlurQuality::UltraLow;
+        assert_eq!(downscale_for(8.0, q), 1);
+        assert_eq!(downscale_for(16.0, q), 2);
+        assert_eq!(downscale_for(32.0, q), 4);
+        assert_eq!(downscale_for(64.0, q), 8);
+        assert!(sigma_for(400.0) / downscale_for(400.0, q) as f32 <= MAX_SIGMA);
+    }
+
+    #[test]
+    fn higher_quality_shrinks_less_but_still_fits_the_kernel() {
+        assert_eq!(downscale_for(64.0, BlurQuality::Low), 4);
+        assert_eq!(downscale_for(64.0, BlurQuality::High), 2);
+        assert_eq!(downscale_for(16.0, BlurQuality::High), 1);
+        assert!(sigma_for(400.0) / downscale_for(400.0, BlurQuality::High) as f32 <= MAX_SIGMA);
     }
 }

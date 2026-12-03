@@ -11,7 +11,7 @@ use super::transition_picture;
 use super::Shell;
 use crate::audio::eq::curve_db;
 use crate::backend::format_bytes;
-use crate::gfx::{Color, Rect, Scene, TextSystem};
+use crate::gfx::{BlurQuality, Color, Rect, Scene, TextSystem};
 use crate::theme::{bold, font, TEXT, TEXT_SECONDARY};
 use crate::ui::{col, div, icon, id, id_at, paint, row, text, El, Id, Painter, Ui};
 use crate::widgets::{bounce, hover, slider, text_field, toggle_switch, TextFieldOpts};
@@ -884,6 +884,7 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
     let (r_hero, f_hero) = toggle_row(ui, id("ap-hero"), Some("home"), "Auto-advance Home hero", shell.settings.hero_auto_turn);
     let (r_amb, f_amb) = toggle_row(ui, id("ap-amb"), Some("sparkles"), "Animated ambient backdrop", shell.settings.animated_backgrounds);
     let (r_blur, f_blur) = toggle_row(ui, id("ap-blur"), Some("expand"), "Blur", blur);
+    let r_bq = blur_quality_row(shell, ui, dirty);
     let (r_eb, f_eb) = toggle_row(ui, id("ap-eb"), Some("lyrics"), "Soft blur on lyrics & sections", el_blur);
     let (r_anim, f_anim) = toggle_row(ui, id("ap-anim"), Some("play"), "Animations", anim);
 
@@ -917,7 +918,29 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
         .child(page_title("Customisation"))
         .child(card_group().child(r_rad).child(row_divider()).child(r_hero).child(row_divider()).child(r_amb))
         .child(section_title("Effects & Motion"))
-        .child(card_group().child(r_blur).child(row_divider()).child(r_eb).child(row_divider()).child(r_anim))
+        .child(card_group().child(r_blur).child(row_divider()).child(r_bq).child(row_divider()).child(r_eb).child(row_divider()).child(r_anim))
+}
+
+// three pills for how sharp blurs are, with a line under saying what the picked one costs
+fn blur_quality_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
+    let opts = [(BlurQuality::UltraLow, "ultraLow", "Ultra low"), (BlurQuality::Low, "low", "Low"), (BlurQuality::High, "high", "High")];
+    let current = blur_quality(&shell.settings);
+    let mut pills = row().gap(6.0);
+    for (idx, (quality, value, label)) in opts.into_iter().enumerate() {
+        let me = id_at("ap-bq", idx);
+        if ui.clicked(me) && quality != current {
+            set_pref(&mut shell.settings, &["appearance", "blurQuality"], json!(value));
+            *dirty = true;
+        }
+        pills = pills.child(action_pill(ui, me, label, false, quality == current));
+    }
+    let note = match current {
+        BlurQuality::UltraLow => "low end stuff",
+        BlurQuality::Low => "cool blurs",
+        BlurQuality::High => "more cooler than low",
+    };
+    let copy = col().grow(1.0).min_w(0.0).gap(3.0).child(text("Blur quality", bold(14.0, TEXT))).child(text(note, font(12.5, TEXT_SECONDARY)));
+    row().w_full().min_h(52.0).px(14.0).py(10.0).gap(13.0).child(light_badge("sparkles")).child(copy).child(pills)
 }
 
 // storage

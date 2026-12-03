@@ -1,6 +1,6 @@
 // the phone's progressive blur bands, up to three stretches each drawn at the resolution its own radius needs
 
-use super::blur::glass_downscale;
+use super::blur::{glass_downscale, BlurQuality};
 
 // band edges land on whole pixels at every resolution (up to k=8), so neighbouring bands line up where they meet
 const BAND_GRID: f32 = 8.0;
@@ -34,7 +34,7 @@ pub(crate) struct BandPlan {
 }
 
 impl BandPlan {
-    pub fn new(length: f32, radius: f32, ramp: f32, low: bool) -> Self {
+    pub fn new(length: f32, radius: f32, ramp: f32, low: bool, quality: BlurQuality) -> Self {
         let mut plan = BandPlan::default();
         let ramp_length = (ramp * length).max(1.0);
         let radius_at = |a: f32| {
@@ -51,13 +51,17 @@ impl BandPlan {
         let mut ks = [1u32; MAX_BANDS];
         plan.count = 1;
         // low quality draws the whole ramp at the resolution its strongest end needs, one capture and a softer start
-        ks[0] = glass_downscale(if low { radius } else { 0.0 }, low);
+        ks[0] = quality.finer(glass_downscale(if low { radius } else { 0.0 }, low));
         if !low {
             // wide blurs (radius >= 56) step k=1 -> k=2 -> k=8 at r=6 and r=28 so the heavy end runs at 1/64 pixels with ~7 taps
             if radius >= 56.0 {
                 for (step, k) in [(6.0f32, 2u32), (28.0f32, 8u32)] {
                     if plan.count == MAX_BANDS || step >= radius {
                         break;
+                    }
+                    let k = quality.finer(k);
+                    if k == ks[plan.count - 1] {
+                        continue;
                     }
                     let at = (ramp_length * (step / radius).sqrt() / BAND_GRID).round() * BAND_GRID;
                     if at <= starts[plan.count - 1] || at >= length {
@@ -72,7 +76,7 @@ impl BandPlan {
                     if plan.count == MAX_BANDS || step >= radius {
                         break;
                     }
-                    let k = glass_downscale(step, low);
+                    let k = quality.finer(glass_downscale(step, low));
                     if k == ks[plan.count - 1] {
                         continue;
                     }
@@ -119,18 +123,20 @@ mod tests {
 
     #[test]
     fn bands_cover_the_whole_length_in_order() {
-        let plan = BandPlan::new(240.0, 64.0, 1.0, false);
-        assert!(plan.count >= 2);
-        assert_eq!(plan.bands[0].start, 0.0);
-        assert_eq!(plan.bands[plan.count - 1].end, 240.0);
-        for pair in plan.bands[..plan.count].windows(2) {
-            assert_eq!(pair[0].end, pair[1].start);
-            assert!(pair[0].k <= pair[1].k);
+        for quality in [BlurQuality::UltraLow, BlurQuality::Low, BlurQuality::High] {
+            let plan = BandPlan::new(240.0, 64.0, 1.0, false, quality);
+            assert!(plan.count >= 2);
+            assert_eq!(plan.bands[0].start, 0.0);
+            assert_eq!(plan.bands[plan.count - 1].end, 240.0);
+            for pair in plan.bands[..plan.count].windows(2) {
+                assert_eq!(pair[0].end, pair[1].start);
+                assert!(pair[0].k < pair[1].k);
+            }
         }
     }
 
     #[test]
     fn low_quality_is_one_band() {
-        assert_eq!(BandPlan::new(240.0, 64.0, 1.0, true).count, 1);
+        assert_eq!(BandPlan::new(240.0, 64.0, 1.0, true, BlurQuality::UltraLow).count, 1);
     }
 }
