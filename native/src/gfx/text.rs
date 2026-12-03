@@ -16,9 +16,10 @@ const LAYOUT_IDLE_FRAMES: u64 = 600;
 // every word is set at -0.04em, which is where inter gets its tight apple look
 const TRACKING: f32 = -0.04;
 
-// inter, the same typeface the phone uses
+// inter, the same typeface the phone uses, whose static 24pt optical files register under this family name in fontdb
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/inter_semibold.ttf");
 static INTER_BOLD: &[u8] = include_bytes!("../../assets/fonts/inter_bold.ttf");
+const INTER_FAMILY: &str = "Inter 24pt";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Weight {
@@ -166,23 +167,17 @@ impl Default for TextSystem {
 impl TextSystem {
     // loads system fonts up front, for headless snapshots and tests that render immediately
     pub fn new() -> Self {
-        let mut fonts = FontSystem::new();
-        fonts.db_mut().load_font_data(INTER_SEMIBOLD.to_vec());
-        fonts.db_mut().load_font_data(INTER_BOLD.to_vec());
-        Self::from_fonts(fonts, None)
+        Self::from_fonts(load_full_fonts(), None)
     }
 
-    // opens immediately with embedded inter while system fallback fonts (cjk, emoji) load on a background thread
+    // opens immediately with only embedded inter while system fallback fonts (cjk, emoji) load on a background thread
     pub fn new_fast(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let fonts = FontSystem::new_with_fonts([
-            fontdb::Source::Binary(Arc::new(INTER_SEMIBOLD)),
-            fontdb::Source::Binary(Arc::new(INTER_BOLD)),
-        ]);
+        let mut db = fontdb::Database::new();
+        load_embedded_inter(&mut db);
+        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("mochy-fonts".into()).spawn(move || {
-            let mut full = FontSystem::new();
-            full.db_mut().load_font_data(INTER_SEMIBOLD.to_vec());
-            full.db_mut().load_font_data(INTER_BOLD.to_vec());
+            let full = load_full_fonts();
             if tx.send(full).is_ok() {
                 wake();
             }
@@ -348,7 +343,7 @@ impl TextSystem {
             Weight::SemiBold => cosmic_text::Weight::SEMIBOLD,
             Weight::Bold => cosmic_text::Weight::BOLD,
         };
-        let attrs = Attrs::new().family(Family::Name("Inter")).weight(weight).letter_spacing(style.tracking);
+        let attrs = Attrs::new().family(Family::Name(INTER_FAMILY)).weight(weight).letter_spacing(style.tracking);
         let align = match style.align {
             Align::Left => None,
             Align::Center => Some(cosmic_text::Align::Center),
@@ -377,7 +372,7 @@ impl TextSystem {
             Weight::SemiBold => cosmic_text::Weight::SEMIBOLD,
             Weight::Bold => cosmic_text::Weight::BOLD,
         };
-        let attrs = Attrs::new().family(Family::Name("Inter")).weight(weight).letter_spacing(style.tracking);
+        let attrs = Attrs::new().family(Family::Name(INTER_FAMILY)).weight(weight).letter_spacing(style.tracking);
         let align = match style.align {
             Align::Left => None,
             Align::Center => Some(cosmic_text::Align::Center),
@@ -482,6 +477,25 @@ fn layout_key(text: &str, style: &TextStyle, scale: f32) -> u64 {
     h ^ (h >> 32)
 }
 
+// embeds inter straight from the binary with no heap copy and makes it the default sans family on every platform
+fn load_embedded_inter(db: &mut fontdb::Database) {
+    db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_SEMIBOLD)));
+    db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_BOLD)));
+    db.set_sans_serif_family(INTER_FAMILY);
+}
+
+// scans system fallback fonts (including android's /system/fonts for cjk and emoji) while keeping bundled inter first
+fn load_full_fonts() -> FontSystem {
+    let mut fonts = FontSystem::new_with_fonts([
+        fontdb::Source::Binary(Arc::new(INTER_SEMIBOLD)),
+        fontdb::Source::Binary(Arc::new(INTER_BOLD)),
+    ]);
+    #[cfg(target_os = "android")]
+    fonts.db_mut().load_fonts_dir("/system/fonts");
+    fonts.db_mut().set_sans_serif_family(INTER_FAMILY);
+    fonts
+}
+
 fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
     for p in rgba.chunks_mut(4) {
         let a = p[3] as u32;
@@ -490,4 +504,29 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
         }
     }
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_inter_resolves_for_both_weights() {
+        let mut db = fontdb::Database::new();
+        load_embedded_inter(&mut db);
+        for w in [fontdb::Weight::SEMIBOLD, fontdb::Weight::BOLD] {
+            let query = fontdb::Query { families: &[fontdb::Family::Name(INTER_FAMILY)], weight: w, ..Default::default() };
+            let id = db.query(&query).expect("bundled inter should match its family and weight");
+            let face = db.face(id).expect("matched face should exist");
+            assert_eq!(face.weight, w);
+            assert!(face.families.iter().any(|(name, _)| name == INTER_FAMILY));
+        }
+        let mut ts = TextSystem::new();
+        let laid = ts.layout("Mochy", &TextStyle::new(16.0, Weight::Bold, Color::WHITE), 1.0);
+        assert!(!laid.glyphs.is_empty());
+        let font_id = laid.glyphs[0].key.font_id;
+        let face = ts.fonts.db().face(font_id).expect("shaped glyph should use a loaded face");
+        assert!(face.families.iter().any(|(name, _)| name == INTER_FAMILY), "expected Inter 24pt, got {:?}", face.families);
+        assert_eq!(face.weight, fontdb::Weight::BOLD);
+    }
 }
