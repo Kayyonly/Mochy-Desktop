@@ -2,13 +2,19 @@
 
 use crate::backend::{Backend, Pixels};
 use crate::gfx::{Color, Gpu, ImageId, Renderer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 // covers come in sizes rounded up to this, so a window that changes scale a pixel doesn't fetch everything again
 const PIXEL_STEP: f32 = 32.0;
 
-// a cover nobody drew for this long goes back to the gpu, and comes back from the network if it's needed again
-const IDLE_FRAMES: u64 = 1800;
+// a cover nobody drew for this long goes back to the gpu, measured in real time so idle views still free textures
+const IDLE_AGE: Duration = Duration::from_secs(45);
+const FAILED_TTL: Duration = Duration::from_secs(60);
+const SWEEP_EVERY: Duration = Duration::from_secs(2);
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 2048;
+const MAX_META_ENTRIES: usize = 512;
 
 // the phone's player backdrop, the cover squeezed to 48 pixels and softened a little before it's warped over the screen
 const SOFT_PX: u32 = 48;
@@ -89,8 +95,8 @@ fn cache_key(pw: u32, ph: u32, kind: Copy, url: &str) -> CacheKey {
 
 enum Slot {
     Loading,
-    Ready { id: ImageId, width: u32, height: u32, used: u64 },
-    Failed,
+    Ready { id: ImageId, width: u32, height: u32, bytes: usize, used: Instant },
+    Failed { at: Instant },
 }
 
 #[derive(Default)]
@@ -102,7 +108,8 @@ pub struct Images {
     themes: HashMap<u64, Color>,
     // how white each cover's bottom is, 0 to 1, so text over it can be given more shade
     glares: HashMap<u64, f32>,
-    frame: u64,
+    ready_bytes: usize,
+    last_sweep: Option<Instant>,
 }
 
 impl Images {
@@ -112,7 +119,13 @@ impl Images {
             return None;
         }
         let px = |v: f32| ((v * scale / PIXEL_STEP).ceil() * PIXEL_STEP) as u32;
-        self.lookup(backend, url, px(w), px(h), Copy::Sharp).map(|(id, _, _)| id)
+        let (mut pw, mut ph) = (px(w).max(1), px(h).max(1));
+        let max_dim = pw.max(ph);
+        if max_dim > MAX_IMAGE_DIM {
+            pw = ((pw as u64 * MAX_IMAGE_DIM as u64) / max_dim as u64).max(1) as u32;
+            ph = ((ph as u64 * MAX_IMAGE_DIM as u64) / max_dim as u64).max(1) as u32;
+        }
+        self.lookup(backend, url, pw, ph, Copy::Sharp).map(|(id, _, _)| id)
     }
 
     // aspect preserving transparent graphic such as an apple music artist wordmark, never cropped, returning its texture and true aspect ratio
@@ -144,8 +157,8 @@ impl Images {
     fn lookup(&mut self, backend: &Backend, url: &str, pw: u32, ph: u32, kind: Copy) -> Option<(ImageId, u32, u32)> {
         let key = cache_key(pw, ph, kind, url);
         match self.slots.get_mut(&key) {
-            Some(Slot::Ready { id, width, height, used }) => {
-                *used = self.frame;
+            Some(Slot::Ready { id, width, height, used, .. }) => {
+                *used = Instant::now();
                 Some((*id, *width, *height))
             }
             Some(_) => None,
@@ -188,8 +201,12 @@ impl Images {
         let Some((w, h)) = dims.split_once('x') else { return };
         let (Ok(pw), Ok(ph)) = (w.parse::<u32>(), h.parse::<u32>()) else { return };
         let cache = cache_key(pw, ph, kind, url);
+        let now = Instant::now();
         let slot = match pixels {
             Some(p) => {
+                if self.grids.len() >= MAX_META_ENTRIES || self.themes.len() >= MAX_META_ENTRIES || self.glares.len() >= MAX_META_ENTRIES {
+                    self.prune_meta();
+                }
                 if !p.grid.is_empty() {
                     self.grids.entry(cache.url_hash).or_insert(p.grid);
                 }
@@ -199,27 +216,78 @@ impl Images {
                 if let Some([r, g, b]) = p.theme {
                     self.themes.entry(cache.url_hash).or_insert_with(|| Color::rgba(r, g, b, 1.0));
                 }
-                Slot::Ready { id: renderer.upload_image_premul(gpu, p.width, p.height, &p.rgba), width: p.width, height: p.height, used: self.frame }
+                let bytes = (p.width as usize).saturating_mul(p.height as usize).saturating_mul(4);
+                self.ready_bytes = self.ready_bytes.saturating_add(bytes);
+                Slot::Ready { id: renderer.upload_image_premul(gpu, p.width, p.height, &p.rgba), width: p.width, height: p.height, bytes, used: now }
             }
-            None => Slot::Failed,
+            None => Slot::Failed { at: now },
         };
-        self.slots.insert(cache, slot);
+        if let Some(Slot::Ready { id, bytes, .. }) = self.slots.insert(cache, slot) {
+            self.ready_bytes = self.ready_bytes.saturating_sub(bytes);
+            renderer.remove_image(id);
+        }
     }
 
     pub fn end_frame(&mut self, renderer: &mut Renderer) {
-        self.frame += 1;
-        // evict idle textures once a second instead of scanning the map every frame
-        if !self.frame.is_multiple_of(60) {
+        let now = Instant::now();
+        if self.last_sweep.is_some_and(|at| now.saturating_duration_since(at) < SWEEP_EVERY) {
             return;
         }
-        let frame = self.frame;
+        self.last_sweep = Some(now);
+        let ready_bytes = &mut self.ready_bytes;
         self.slots.retain(|_, slot| match slot {
-            Slot::Ready { id, used, .. } if frame - *used > IDLE_FRAMES => {
+            Slot::Ready { id, bytes, used, .. } if now.saturating_duration_since(*used) >= IDLE_AGE => {
+                *ready_bytes = ready_bytes.saturating_sub(*bytes);
                 renderer.remove_image(*id);
                 false
             }
+            Slot::Failed { at } if now.saturating_duration_since(*at) >= FAILED_TTL => false,
             _ => true,
         });
+        // when decoded covers exceed the vram budget, drop the oldest offscreen ones first without touching visible ones
+        if self.ready_bytes > MAX_IMAGE_BYTES {
+            let mut stale: Vec<(Instant, CacheKey)> = self
+                .slots
+                .iter()
+                .filter_map(|(k, s)| match s {
+                    Slot::Ready { used, .. } if now.saturating_duration_since(*used) >= SWEEP_EVERY => Some((*used, *k)),
+                    _ => None,
+                })
+                .collect();
+            stale.sort_by_key(|(used, _)| *used);
+            for (_, key) in stale {
+                if self.ready_bytes <= MAX_IMAGE_BYTES {
+                    break;
+                }
+                if let Some(Slot::Ready { id, bytes, .. }) = self.slots.remove(&key) {
+                    self.ready_bytes = self.ready_bytes.saturating_sub(bytes);
+                    renderer.remove_image(id);
+                }
+            }
+        }
+    }
+
+    // keeps colour metadata bounded while retaining every cover still present in the texture cache
+    fn prune_meta(&mut self) {
+        let live: HashSet<u64> = self.slots.keys().map(|k| k.url_hash).collect();
+        if self.grids.len() >= MAX_META_ENTRIES {
+            self.grids.retain(|h, _| live.contains(h));
+            if self.grids.len() >= MAX_META_ENTRIES {
+                self.grids.clear();
+            }
+        }
+        if self.themes.len() >= MAX_META_ENTRIES {
+            self.themes.retain(|h, _| live.contains(h));
+            if self.themes.len() >= MAX_META_ENTRIES {
+                self.themes.clear();
+            }
+        }
+        if self.glares.len() >= MAX_META_ENTRIES {
+            self.glares.retain(|h, _| live.contains(h));
+            if self.glares.len() >= MAX_META_ENTRIES {
+                self.glares.clear();
+            }
+        }
     }
 }
 

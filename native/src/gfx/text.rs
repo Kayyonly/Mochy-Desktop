@@ -6,12 +6,15 @@ use etagere::{size2, AtlasAllocator};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 const MASK_ATLAS: u32 = 2048;
 const COLOR_ATLAS: u32 = 1024;
 
-// a layout nobody drew in this many frames is dropped
-const LAYOUT_IDLE_FRAMES: u64 = 600;
+// layouts unused for this long are dropped regardless of frame rate
+const LAYOUT_IDLE_AGE: Duration = Duration::from_secs(15);
+const LAYOUT_SWEEP_EVERY: Duration = Duration::from_secs(2);
+const MAX_CACHED_LAYOUTS: usize = 1024;
 
 // every word is set at -0.04em, which is where inter gets its tight apple look
 const TRACKING: f32 = -0.04;
@@ -125,19 +128,19 @@ pub(crate) struct Upload {
 struct CachedLayout {
     text: String,
     laid: Rc<Laid>,
-    last_used: u64,
+    last_used: Instant,
 }
 
 struct CachedMeasure {
     len: usize,
     size: (f32, f32),
-    last_used: u64,
+    last_used: Instant,
 }
 
 struct CachedMinWidth {
     len: usize,
     width: f32,
-    last_used: u64,
+    last_used: Instant,
 }
 
 pub struct TextSystem {
@@ -153,7 +156,8 @@ pub struct TextSystem {
     measures: HashMap<u64, CachedMeasure>,
     min_widths: HashMap<u64, CachedMinWidth>,
     pub(crate) uploads: Vec<Upload>,
-    frame: u64,
+    now: Instant,
+    last_sweep: Instant,
     pub shape_misses: u64,
     pub layout_hits: u64,
 }
@@ -186,6 +190,7 @@ impl TextSystem {
     }
 
     fn from_fonts(fonts: FontSystem, pending_fonts: Option<mpsc::Receiver<FontSystem>>) -> Self {
+        let now = Instant::now();
         Self {
             fonts,
             pending_fonts,
@@ -198,7 +203,8 @@ impl TextSystem {
             measures: HashMap::new(),
             min_widths: HashMap::new(),
             uploads: Vec::new(),
-            frame: 0,
+            now,
+            last_sweep: now,
             shape_misses: 0,
             layout_hits: 0,
         }
@@ -233,13 +239,13 @@ impl TextSystem {
         let key = layout_key(text, style, 1.0);
         if let Some(cached) = self.measures.get_mut(&key) {
             if cached.len == text.len() {
-                cached.last_used = self.frame;
+                cached.last_used = self.now;
                 self.layout_hits += 1;
                 return cached.size;
             }
         }
         let size = self.shape_metrics(text, style);
-        self.measures.insert(key, CachedMeasure { len: text.len(), size, last_used: self.frame });
+        self.measures.insert(key, CachedMeasure { len: text.len(), size, last_used: self.now });
         size
     }
 
@@ -248,7 +254,7 @@ impl TextSystem {
         let key = layout_key(text, style, 0.0);
         if let Some(cached) = self.min_widths.get_mut(&key) {
             if cached.len == text.len() {
-                cached.last_used = self.frame;
+                cached.last_used = self.now;
                 self.layout_hits += 1;
                 return cached.width;
             }
@@ -258,7 +264,7 @@ impl TextSystem {
         // japanese, chinese and korean break between any two characters like css, otherwise a line with no spaces counts as one long word and won't wrap
         let units: Vec<&str> = text.split_whitespace().flat_map(break_units).collect();
         let widest = units.into_iter().map(|unit| self.measure(unit, &flat).0).fold(0.0f32, f32::max);
-        self.min_widths.insert(key, CachedMinWidth { len: text.len(), width: widest, last_used: self.frame });
+        self.min_widths.insert(key, CachedMinWidth { len: text.len(), width: widest, last_used: self.now });
         widest
     }
 
@@ -274,14 +280,14 @@ impl TextSystem {
         let key = layout_key(text, style, scale);
         if let Some(cached) = self.layouts.get_mut(&key) {
             if cached.text == text {
-                cached.last_used = self.frame;
+                cached.last_used = self.now;
                 self.layout_hits += 1;
                 return cached.laid.clone();
             }
         }
         self.shape_misses += 1;
         let laid = Rc::new(self.shape(text, style, scale));
-        self.layouts.insert(key, CachedLayout { text: text.to_string(), laid: laid.clone(), last_used: self.frame });
+        self.layouts.insert(key, CachedLayout { text: text.to_string(), laid: laid.clone(), last_used: self.now });
         laid
     }
 
@@ -317,15 +323,24 @@ impl TextSystem {
     }
 
     pub(crate) fn end_frame(&mut self) {
-        self.frame += 1;
-        // prune idle cache entries once a second instead of scanning every hashmap every frame
-        if !self.frame.is_multiple_of(60) {
+        let now = Instant::now();
+        self.now = now;
+        if now.saturating_duration_since(self.last_sweep) < LAYOUT_SWEEP_EVERY && self.layouts.len() <= MAX_CACHED_LAYOUTS {
             return;
         }
-        let frame = self.frame;
-        self.layouts.retain(|_, l| frame - l.last_used < LAYOUT_IDLE_FRAMES);
-        self.measures.retain(|_, m| frame - m.last_used < LAYOUT_IDLE_FRAMES);
-        self.min_widths.retain(|_, m| frame - m.last_used < LAYOUT_IDLE_FRAMES);
+        self.last_sweep = now;
+        self.layouts.retain(|_, l| now.saturating_duration_since(l.last_used) < LAYOUT_IDLE_AGE);
+        self.measures.retain(|_, m| now.saturating_duration_since(m.last_used) < LAYOUT_IDLE_AGE);
+        self.min_widths.retain(|_, m| now.saturating_duration_since(m.last_used) < LAYOUT_IDLE_AGE);
+        if self.layouts.len() > MAX_CACHED_LAYOUTS {
+            self.layouts.clear();
+        }
+        if self.measures.len() > MAX_CACHED_LAYOUTS * 2 {
+            self.measures.clear();
+        }
+        if self.min_widths.len() > MAX_CACHED_LAYOUTS * 2 {
+            self.min_widths.clear();
+        }
     }
 
     // measures text without building a placed-glyph vec, so layout probes stay light

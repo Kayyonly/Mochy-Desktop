@@ -40,9 +40,10 @@ const TOKEN_MARGIN_SECS: u64 = 600;
 const TOKEN_GUESS_SECS: u64 = 6 * 3600;
 const TOKEN_RETRY_COOLDOWN_SECS: u64 = 10 * 60;
 
-// lookup cache lifetimes, hits stay for a day and misses clear after ten minutes so a blip doesn't stick
+// lookup cache lifetimes and size cap so long sessions never accumulate stale entries
 const HIT_TTL: Duration = Duration::from_secs(24 * 3600);
 const MISS_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_CACHE_ENTRIES: usize = 256;
 
 #[derive(Default)]
 struct TokenState {
@@ -1354,8 +1355,15 @@ fn cache_get<T: Clone>(cell: &OnceLock<Mutex<HashMap<String, (Option<T>, Instant
 fn cache_put<T: Clone>(cell: &OnceLock<Mutex<HashMap<String, (Option<T>, Instant)>>>, key: String, val: Option<T>) {
     let map = cell.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = map.lock() {
+        let now = Instant::now();
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.retain(|_, (_, exp)| *exp > now);
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
         let ttl = if val.is_some() { HIT_TTL } else { MISS_TTL };
-        guard.insert(key, (val, Instant::now() + ttl));
+        guard.insert(key, (val, now + ttl));
     }
 }
 

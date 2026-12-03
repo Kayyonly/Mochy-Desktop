@@ -317,6 +317,7 @@ impl Backend {
     pub fn start(wake: Wake) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(6)
             .enable_all()
             .thread_name("mochy-core")
             .build()
@@ -337,6 +338,8 @@ impl Backend {
                     let local = LocalMusic::new(&library.data_dir());
                     let mods = Arc::new(tokio::sync::RwLock::new(modules::load(&library.data_dir())));
                     let link = LinkHub::new(library.clone(), local.clone());
+                    // caps concurrent cover decodes so startup shelves never pile up dozens of decoded bitmaps in ram
+                    let image_gate = Arc::new(tokio::sync::Semaphore::new(4));
 
                     // start mochy link in the background so pairing, mDNS, remote control and library sync stay live
                     let ev_link = link_outgoing.clone();
@@ -396,6 +399,7 @@ impl Backend {
                     while let Some(request) = incoming.recv().await {
                         let mods = mods.clone();
                         let recommender = recommender.clone();
+                        let image_gate = image_gate.clone();
                         let (innertube, lyrics, library, local, link, outgoing, lib_outgoing, link_outgoing, wake) = (
                             innertube.clone(),
                             lyrics.clone(),
@@ -415,6 +419,7 @@ impl Backend {
                                     None
                                 }
                                 Request::Image { key, url, width, height, blur, fit } => {
+                                    let _permit = image_gate.acquire_owned().await.ok();
                                     Some(Reply::Image { key, pixels: fetch_image(&innertube, url, width, height, blur, fit).await })
                                 }
                                 Request::Lyrics(song, pick) => {
@@ -1683,6 +1688,10 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
         // a server that ignored the range sent the song from its start, so what's already here is skipped
         let mut skip = if response.status().as_u16() == 200 { at as usize } else { 0 };
         loop {
+            if Arc::strong_count(&buffer) == 1 {
+                buffer.finish(false);
+                return;
+            }
             match response.chunk().await {
                 Ok(Some(bytes)) => {
                     let fresh = &bytes[skip.min(bytes.len())..];
@@ -1751,10 +1760,17 @@ async fn fetch_bytes(innertube: &InnerTube, url: &str) -> Option<Vec<u8>> {
 fn cover_pixels(bytes: &[u8], width: u32, height: u32, blur: f32, trim: bool, fit: bool) -> Option<Pixels> {
     let decoded = image::load_from_memory(bytes).ok()?;
     let image = if trim { trim_letterbox(decoded) } else { decoded };
-    let mut filled = if fit {
-        image.resize(width.max(1), height.max(1), image::imageops::FilterType::Lanczos3).to_rgba8()
+    let (tw, th) = (width.max(1), height.max(1));
+    let mut filled = if !fit && image.width() == tw && image.height() == th {
+        image.into_rgba8()
+    } else if fit {
+        if image.width() == tw && image.height() == th {
+            image.into_rgba8()
+        } else {
+            image.resize(tw, th, image::imageops::FilterType::Lanczos3).into_rgba8()
+        }
     } else {
-        image.resize_to_fill(width.max(1), height.max(1), image::imageops::FilterType::CatmullRom).to_rgba8()
+        image.resize_to_fill(tw, th, image::imageops::FilterType::CatmullRom).into_rgba8()
     };
     if blur > 0.0 {
         filled = image::imageops::blur(&filled, blur);

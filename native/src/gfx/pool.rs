@@ -1,12 +1,14 @@
 // offscreen pictures reused frame to frame, so layers and blur passes don't allocate gpu memory while things move
 
 use super::{Gpu, LAYER_FORMAT};
+use std::time::{Duration, Instant};
 
-// sizes are rounded up to 64px buckets so animating layers reuse the same textures instead of allocating new ones
+// sizes round up to 64px buckets so animating layers reuse the same textures instead of allocating new ones
 const SIZE_STEP: u32 = 64;
 
-// a texture nobody asked for in this many frames is handed back to the gpu
-const IDLE_FRAMES: u64 = 240;
+// offscreen textures unused for this long are handed back to the gpu regardless of frame rate
+const IDLE_AGE: Duration = Duration::from_secs(6);
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 pub(crate) struct PoolTex {
     pub view: wgpu::TextureView,
@@ -14,7 +16,7 @@ pub(crate) struct PoolTex {
     pub width: u32,
     pub height: u32,
     busy: bool,
-    last_used: u64,
+    last_used: Instant,
     _texture: wgpu::Texture,
 }
 
@@ -22,12 +24,13 @@ pub(crate) struct PoolTex {
 pub(crate) struct Pool {
     pub items: Vec<PoolTex>,
     pub generation: u64,
-    frame: u64,
+    last_sweep: Option<Instant>,
 }
 
 impl Pool {
-    // best-fit free texture at least this big (up to 2x each side so animating blurs reuse without creating dozens of textures)
+    // best fit free texture at least this big so animating blurs reuse without creating dozens of textures
     pub fn acquire(&mut self, gpu: &Gpu, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, w: u32, h: u32) -> usize {
+        let now = Instant::now();
         let width = w.max(1).div_ceil(SIZE_STEP) * SIZE_STEP;
         let height = h.max(1).div_ceil(SIZE_STEP) * SIZE_STEP;
         let max_w = width.saturating_mul(2);
@@ -41,7 +44,7 @@ impl Pool {
             .map(|(i, _)| i);
         if let Some(i) = best {
             self.items[i].busy = true;
-            self.items[i].last_used = self.frame;
+            self.items[i].last_used = now;
             return i;
         }
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -56,7 +59,7 @@ impl Pool {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind = texture_bind(gpu, layout, sampler, &view);
-        self.items.push(PoolTex { view, bind, width, height, busy: true, last_used: self.frame, _texture: texture });
+        self.items.push(PoolTex { view, bind, width, height, busy: true, last_used: now, _texture: texture });
         self.items.len() - 1
     }
 
@@ -66,16 +69,16 @@ impl Pool {
     }
 
     pub fn end_frame(&mut self) {
-        self.frame += 1;
         for t in &mut self.items {
             t.busy = false;
         }
-        if !self.frame.is_multiple_of(60) {
+        let now = Instant::now();
+        if self.last_sweep.is_some_and(|at| now.saturating_duration_since(at) < SWEEP_EVERY) {
             return;
         }
-        let frame = self.frame;
+        self.last_sweep = Some(now);
         let before = self.items.len();
-        self.items.retain(|t| frame - t.last_used < IDLE_FRAMES);
+        self.items.retain(|t| now.saturating_duration_since(t.last_used) < IDLE_AGE);
         if self.items.len() != before {
             self.generation += 1;
         }

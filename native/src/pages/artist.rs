@@ -56,10 +56,12 @@ impl ArtistView {
         (area_h * 0.62).clamp(380.0, 620.0)
     }
 
-    // a still for behind the name, preferring the motion video's preview frame so the fade never pops
+    // a still for behind the name, quantized so window resizes reuse the same cached banner
     fn still(&self, w: f32, h: f32) -> Option<String> {
         if let Some(t) = self.editorial().and_then(|a| a.preview_frame.as_deref().or(a.banner.as_deref())) {
-            return Some(apple_art(t, (w * 2.0) as u32, (h * 2.0) as u32));
+            let rw = ((w * 2.0).ceil() as u32).div_ceil(128).saturating_mul(128).clamp(512, 1920);
+            let rh = ((h * 2.0).ceil() as u32).div_ceil(128).saturating_mul(128).clamp(384, 1080);
+            return Some(apple_art(t, rw, rh));
         }
         let Some(Ok(data)) = &self.loaded else { return None };
         data.page.banner.clone().or_else(|| data.page.artist.thumbnail.clone())
