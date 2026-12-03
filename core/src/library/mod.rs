@@ -768,6 +768,19 @@ impl Library {
         }
     }
 
+    // a song dragged onto another's spot in one of your playlists, found by id since the page leaves out songs the library no longer has
+    pub async fn move_in_playlist(&self, id: &str, song_id: &str, onto: &str) {
+        let mut store = self.data.write().await;
+        let Some(p) = store.playlists.iter_mut().find(|p| p.id == id) else { return };
+        let (Some(from), Some(to)) = (p.song_ids.iter().position(|s| s == song_id), p.song_ids.iter().position(|s| s == onto)) else { return };
+        if from == to {
+            return;
+        }
+        let song = p.song_ids.remove(from);
+        p.song_ids.insert(to, song);
+        self.save(&store).await;
+    }
+
     pub async fn toggle_pin(&self, id: &str) {
         let mut store = self.data.write().await;
         if let Some(p) = store.playlists.iter_mut().find(|p| p.id == id) {

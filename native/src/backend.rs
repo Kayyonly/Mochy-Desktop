@@ -182,6 +182,8 @@ pub enum PlaylistEdit {
     // songs into one of yours, one from a song's sheet or a whole album or playlist
     AddAll { songs: Vec<SongItem>, playlist_id: String, name: String },
     Remove { song_id: String, playlist_id: String },
+    // a song dragged onto another's spot in one of yours
+    Move { playlist_id: String, song_id: String, onto: String },
     // a new playlist of yours, with its cover and the songs it was made for already in it
     Create { id: String, name: String, description: Option<String>, cover: Option<CoverPick>, songs: Vec<SongItem> },
     // a new name and description, and a new cover when one was picked
@@ -532,6 +534,10 @@ impl Backend {
                                         PlaylistEdit::Remove { song_id, playlist_id } => {
                                             library.remove_from_playlist(&song_id, &playlist_id).await;
                                             Some("Taken out of the playlist.".to_string())
+                                        }
+                                        PlaylistEdit::Move { playlist_id, song_id, onto } => {
+                                            library.move_in_playlist(&playlist_id, &song_id, &onto).await;
+                                            None
                                         }
                                         PlaylistEdit::Edit { id, name, description, cover } => {
                                             library.edit_playlist(&id, name, description).await;

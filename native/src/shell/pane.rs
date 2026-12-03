@@ -3,9 +3,12 @@
 use super::settings_prefs::{animations_enabled, element_blur_enabled, high_bloom_enabled, romanize_enabled};
 use super::{lyrics, Metrics, PaneTab, Shell};
 use crate::gfx::{Backdrop, Color, Rect, Scene, TextSystem};
-use crate::theme::{bold, font, PANEL, SURFACE, SWITCH_ON, TEXT, TEXT_SECONDARY};
-use crate::ui::{col, div, icon, id, id_at, image, row, text, El, Id, Ui};
+use crate::theme::{bold, font, HOVER, PANEL, SURFACE, SWITCH_ON, TEXT, TEXT_SECONDARY};
+use crate::ui::{col, div, icon, id, id_at, image, row, sub, text, Curve, El, Id, Ui};
 use crate::widgets::{bounce, hover};
+
+// an up next row is its cover plus padding, which is what a drag in the pane counts in
+const QUEUE_PITCH: f32 = 52.0;
 
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, m: &Metrics, open: f32) {
     let full = Rect::new(0.0, 0.0, m.width, m.height);
@@ -129,6 +132,15 @@ fn pane_lyrics(shell: &Shell) -> lyrics::LyricsLook {
 }
 
 fn queue<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
+    // the cross and a finished drag change the queue before the rows are built from it
+    if let Some(i) = (shell.index + 1..shell.queue.len()).find(|i| ui.clicked(id_at("queue-remove", *i))) {
+        shell.remove_from_queue(i);
+    }
+    let after = shell.index + 1;
+    let drag = ui.reorder(id("pane-queue"), shell.queue.len().saturating_sub(after).min(60), QUEUE_PITCH, |k| id_at("queue-grip", after + k));
+    if let Some((from, to, _)) = drag.dropped {
+        shell.move_in_queue(after + from, after + to);
+    }
     let list = col().scroll_y(id("pane-queue")).grow(1.0).min_h(0.0).pad(8.0, 14.0, 28.0, 14.0);
     let Some(song) = shell.current.clone() else {
         return list.child(text("Nothing playing yet. Pick a song from your home.", font(14.0, TEXT_SECONDARY).line_height(1.4)).margin(6.0, 2.0, 0.0, 2.0));
@@ -154,7 +166,7 @@ fn queue<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
         return list.child(text("Finding what plays next...", font(13.0, TEXT_SECONDARY)).margin(6.0, 2.0, 0.0, 2.0));
     }
     list = list.child(text("Up next", bold(13.0, TEXT_SECONDARY)).margin(4.0, 2.0, 6.0, 2.0));
-    for (i, next) in upcoming {
+    for (k, (i, next)) in upcoming.into_iter().enumerate() {
         let me = id_at("queue-row", i);
         if ui.context_clicked(me) {
             super::sheet::open_queued(shell, next.clone(), i, me, ui.input.pointer);
@@ -165,16 +177,29 @@ fn queue<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
             Some(c) => image(c).size(40.0, 40.0).radius(8.0),
             None => div().size(40.0, 40.0).no_shrink().radius(8.0).bg(SURFACE),
         };
-        list = list.child(
-            row()
-                .id(me)
-                .gap(11.0)
-                .p(6.0)
-                .radius(10.0)
-                .bg(Color::WHITE.with_alpha(0.06 * h))
-                .child(art)
-                .child(col().gap(2.0).min_w(0.0).grow(1.0).child(text(next.title.clone(), font(13.0, TEXT).lines(1))).child(text(next.artist_names(), font(11.5, TEXT_SECONDARY).lines(1)))),
-        );
+        let shift = ui.reorder_shift(&drag, k, id(&next.id), QUEUE_PITCH);
+        let lifted = drag.lifts(k);
+        // the buttons stay while the pointer is on them, since that takes the hover off the row itself
+        let shown = ui.anim(sub(me, 3), if ui.pointer_in(me) || lifted { 1.0 } else { 0.0 }, HOVER, Curve::Ease);
+        let mut r = row()
+            .id(me)
+            .gap(11.0)
+            .p(6.0)
+            .radius(10.0)
+            .align_center()
+            .bg(Color::WHITE.with_alpha(0.06 * h))
+            .child(art)
+            .child(col().gap(2.0).min_w(0.0).grow(1.0).child(text(next.title.clone(), font(13.0, TEXT).lines(1))).child(text(next.artist_names(), font(11.5, TEXT_SECONDARY).lines(1))));
+        if shown > 0.01 {
+            r = r.child(super::queue::small_button(ui, id_at("queue-remove", i), "close", shown));
+            if shell.steer.is_none() {
+                r = r.child(super::queue::small_button(ui, id_at("queue-grip", i), "list", shown));
+            }
+        }
+        if lifted {
+            r = r.bg(Color::hex(0x2a2a2a)).shadow(10.0, 24.0, Color::BLACK.with_alpha(0.4)).scale(1.02);
+        }
+        list = list.child(r.offset(0.0, shift));
     }
     list
 }

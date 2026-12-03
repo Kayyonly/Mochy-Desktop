@@ -4,12 +4,14 @@
 #![allow(dead_code)]
 
 mod anim;
+mod drag;
 mod icons;
 mod input;
 mod layout;
 
 #[allow(unused_imports)]
 pub use anim::{damped_step, Curve, Spring};
+pub use drag::Reorder;
 pub use icons::Icons;
 pub use input::Input;
 #[allow(unused_imports)]

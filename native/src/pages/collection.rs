@@ -5,7 +5,7 @@ use crate::backend::Collection;
 use crate::gfx::{Backdrop, Color, Edge, Fill, Layer, Mask, Rect, Scene};
 use crate::theme::{bold, font, ACCENT, SURFACE, TEXT};
 use crate::transport::play_glyph;
-use crate::ui::{col, div, icon, id, id_at, image, row, text, El, Ui};
+use crate::ui::{col, div, icon, id, id_at, image, row, text, El, Reorder, Ui};
 use crate::widgets::{bounce, hover};
 
 // the cover takes this much of the width, its last stretch fading and blurring into the page's colour
@@ -25,6 +25,13 @@ const NAME_GAP: f32 = 14.0;
 const ARTIST_SHARE: f32 = 0.3;
 const TIME_W: f32 = 64.0;
 const MORE_W: f32 = 32.0;
+const GRIP_W: f32 = 28.0;
+
+// a row is its cover plus padding, and rows sit 2 apart, which is what scrolling and a drag count in
+const STRIDE: f32 = THUMB + ROW_PAD * 2.0 + 2.0;
+
+// the dragged row's own background, solid so the rows it passes don't show through it
+const LIFTED: Color = Color::hex(0x2a2a2a);
 const LIST_RIGHT: f32 = 32.0;
 
 // the phone's play pill with the round shuffle beside it (PlaylistDetail.kt), frosted white with dark ink, 33 tall
@@ -38,6 +45,8 @@ const THEME_SAMPLE: f32 = 56.0;
 pub struct CollectionPage {
     pub opened: Opened,
     pub loaded: Option<Result<Collection, String>>,
+    // one of your own playlists, whose songs can be dragged into a new order
+    pub editable: bool,
 }
 
 pub enum Action {
@@ -52,7 +61,22 @@ pub enum Action {
 
 impl CollectionPage {
     pub fn new(opened: Opened) -> Self {
-        Self { opened, loaded: None }
+        Self { opened, loaded: None, editable: false }
+    }
+
+    // reads a drag on your own playlist's rows, and a drop moves the song on the page at once so this frame already draws the new order, handing back the song and the one whose spot it took
+    pub fn reorder(&mut self, ui: &mut Ui) -> (Reorder, Option<(String, String)>) {
+        let count = self.collection().map_or(0, |c| c.songs.len());
+        if !self.editable || count == 0 {
+            return (Reorder::default(), None);
+        }
+        let drag = ui.reorder(id("collection-rows"), count, STRIDE, |i| id_at("collection-grip", i));
+        let Some((from, to, _)) = drag.dropped else { return (drag, None) };
+        let Some(Ok(collection)) = self.loaded.as_mut() else { return (drag, None) };
+        let moved = (collection.songs[from].id.clone(), collection.songs[to].id.clone());
+        let song = collection.songs.remove(from);
+        collection.songs.insert(to, song);
+        (drag, Some(moved))
     }
 
     fn collection(&self) -> Option<&Collection> {
@@ -135,7 +159,8 @@ impl CollectionPage {
     }
 
     // playing is the song playing now, if any, so its row and the play pill can show it
-    pub fn view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, area: Rect, top: f32, playing: Option<&str>, sounding: bool) -> (El<'a>, Action) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, area: Rect, top: f32, playing: Option<&str>, sounding: bool, drag: &Reorder) -> (El<'a>, Action) {
         let mut action = Action::None;
         if ui.clicked(id("collection-back")) {
             action = Action::Back;
@@ -195,7 +220,7 @@ impl CollectionPage {
         // the column titles scroll with the songs, so the list reads as one table
         let table_x = area.w * TABLE_FROM;
         let artist_w = ((area.w - table_x - LIST_RIGHT) * ARTIST_SHARE).round();
-        let table = col().absolute(Some(0.0), Some(0.0), Some(0.0), Some(table_x)).child(self.rows(ui, covers, playing, artist_w, top.max(TABLE_TOP), area.h, &mut action));
+        let table = col().absolute(Some(0.0), Some(0.0), Some(0.0), Some(table_x)).child(self.rows(ui, covers, playing, artist_w, top.max(TABLE_TOP), area.h, drag, &mut action));
         (div().w_full().h_full().child(words).child(table), action)
     }
 
@@ -227,9 +252,9 @@ impl CollectionPage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rows<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, playing: Option<&str>, artist_w: f32, top: f32, viewport_h: f32, action: &mut Action) -> El<'a> {
+    fn rows<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, playing: Option<&str>, artist_w: f32, top: f32, viewport_h: f32, drag: &Reorder, action: &mut Action) -> El<'a> {
         let list_id = id("collection-rows");
-        let list = col().scroll_y(list_id).grow(1.0).min_h(0.0).gap(2.0).pad(top, LIST_RIGHT, 60.0, 0.0).child(header(artist_w));
+        let list = col().scroll_y(list_id).grow(1.0).min_h(0.0).gap(2.0).pad(top, LIST_RIGHT, 60.0, 0.0).child(header(artist_w, self.editable));
         match &self.loaded {
             None => {
                 let block = |w: f32| div().h(12.0).w(w).radius(6.0).bg(Color::WHITE.with_alpha(0.12));
@@ -241,8 +266,7 @@ impl CollectionPage {
                 .child(row().id(id("collection-retry")).self_start().h(34.0).px(18.0).radius(17.0).margin(10.0, 0.0, 0.0, 0.0).bg(ACCENT).child(text("Try again", bold(13.0, TEXT)))),
             Some(Ok(collection)) => {
                 let count = collection.songs.len();
-                let row_h = THUMB + ROW_PAD * 2.0;
-                let stride = row_h + 2.0;
+                let stride = STRIDE;
                 let scroll_y = ui.scroll_offset(list_id);
                 let head_h = top + 30.0 + 2.0;
                 let start = (((scroll_y - head_h) / stride).floor() as isize - 3).clamp(0, count as isize) as usize;
@@ -278,20 +302,30 @@ impl CollectionPage {
                         .child_if(current, || div().absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().bg(Color::BLACK.with_alpha(0.45)).child(icon("volume", 16.0, TEXT)));
                     let name = text(song.title.as_str(), bold(14.0, TEXT).lines(1)).min_w(0.0);
                     let more_button = row().id(more).w(MORE_W).h(28.0).no_shrink().radius(14.0).center().bg(Color::WHITE.with_alpha(0.1 * more_lit)).child(icon("more", 15.0, Color::WHITE.with_alpha(0.7 + 0.3 * lit)));
-                    list = list.child(
-                        row()
-                            .id(me)
-                            .gap(NAME_GAP)
-                            .p(ROW_PAD)
-                            .radius(12.0)
-                            .align_center()
-                            .bg(Color::WHITE.with_alpha(0.07 * lit + if current { 0.06 } else { 0.0 }))
-                            .child(art)
-                            .child(row().grow(1.0).min_w(0.0).child(name))
-                            .child(cell(song.artist_names(), artist_w))
-                            .child(cell(song.duration.map(clock).unwrap_or_default(), TIME_W))
-                            .child(more_button),
-                    );
+                    let mut line = row()
+                        .id(me)
+                        .gap(NAME_GAP)
+                        .p(ROW_PAD)
+                        .radius(12.0)
+                        .align_center()
+                        .bg(Color::WHITE.with_alpha(0.07 * lit + if current { 0.06 } else { 0.0 }))
+                        .child(art)
+                        .child(row().grow(1.0).min_w(0.0).child(name))
+                        .child(cell(song.artist_names(), artist_w))
+                        .child(cell(song.duration.map(clock).unwrap_or_default(), TIME_W))
+                        .child(more_button);
+                    if self.editable {
+                        // the grip sits past the menu button, where the phone puts its drag handle
+                        let grip = id_at("collection-grip", i);
+                        let grip_lit = hover(ui, grip);
+                        line = line.child(row().id(grip).w(GRIP_W).h(28.0).no_shrink().radius(14.0).center().bg(Color::WHITE.with_alpha(0.1 * grip_lit)).child(icon("list", 14.0, Color::WHITE.with_alpha(0.45 + 0.4 * lit.max(grip_lit)))));
+                        let shift = ui.reorder_shift(drag, i, id(&song.id), STRIDE);
+                        if drag.lifts(i) {
+                            line = line.bg(LIFTED).shadow(10.0, 24.0, Color::BLACK.with_alpha(0.4)).scale(1.01);
+                        }
+                        line = line.offset(0.0, shift);
+                    }
+                    list = list.child(line);
                 }
                 if end < count {
                     list = list.child(div().h(((count - end) as f32 * stride - 2.0).max(0.0)).no_shrink());
@@ -303,7 +337,7 @@ impl CollectionPage {
 }
 
 // the column titles with thin rules between them, padded exactly like a row so every column lines up with the cells below
-fn header<'a>(artist_w: f32) -> El<'a> {
+fn header<'a>(artist_w: f32, editable: bool) -> El<'a> {
     let label = |words: &'static str| text(words, font(12.5, Color::WHITE.with_alpha(0.55)));
     let rule = || div().size(1.0, 16.0).no_shrink().bg(Color::WHITE.with_alpha(0.2));
     row()
@@ -316,6 +350,7 @@ fn header<'a>(artist_w: f32) -> El<'a> {
         .child(rule())
         .child(row().w(TIME_W - 1.0).no_shrink().px(12.0).child(label("Time")))
         .child(div().w(MORE_W).no_shrink())
+        .child_if(editable, || div().w(NAME_GAP + GRIP_W).no_shrink())
 }
 
 fn cell<'a>(words: String, width: f32) -> El<'a> {

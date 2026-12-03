@@ -128,6 +128,58 @@ impl Shell {
         }
     }
 
+    // moves a song that's still to come to another spot after the playing one, and turning shuffle off still brings back the order it had
+    pub(crate) fn move_in_queue(&mut self, from: usize, to: usize) {
+        // the phone has no way to be told a new order, so its queue stays as it is
+        if self.steer.is_some() {
+            return;
+        }
+        let after = self.index + 1;
+        if from == to || from < after || to < after || from >= self.queue.len() || to >= self.queue.len() {
+            return;
+        }
+        let song = self.queue.remove(from);
+        self.queue.insert(to, song);
+    }
+
+    // forgets what already played, so the playing song sits at the top
+    pub(crate) fn clear_history(&mut self) {
+        if self.index == 0 || self.steer.is_some() {
+            return;
+        }
+        let played: Vec<SongItem> = self.queue.drain(..self.index).collect();
+        self.index = 0;
+        if let Some(original) = self.unshuffled.as_mut() {
+            for song in &played {
+                if let Some(spot) = original.iter().position(|s| s.id == song.id) {
+                    original.remove(spot);
+                }
+            }
+        }
+    }
+
+    // takes a song out of what plays, the playing one stays put, and a song already fetched to fade in is dropped by prefetch_next on its own
+    pub(crate) fn remove_from_queue(&mut self, at: usize) {
+        if let Some(steer) = self.steer.as_ref() {
+            if let Some(spot) = steer.spot(at) {
+                self.backend.link_remote_queue("remove", spot);
+            }
+            return;
+        }
+        if at >= self.queue.len() || at == self.index {
+            return;
+        }
+        let gone = self.queue.remove(at);
+        if at < self.index {
+            self.index -= 1;
+        }
+        if let Some(original) = self.unshuffled.as_mut() {
+            if let Some(spot) = original.iter().position(|s| s.id == gone.id) {
+                original.remove(spot);
+            }
+        }
+    }
+
     // youtube's radio for the playing song takes over everything after it, and the song itself plays on undisturbed
     pub(crate) fn start_radio(&mut self) {
         let Some(song) = self.current.clone() else { return };

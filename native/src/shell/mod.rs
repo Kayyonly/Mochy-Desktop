@@ -32,7 +32,7 @@ mod window_controls;
 pub use window_controls::WindowRequest;
 
 use crate::audio::Player;
-use crate::backend::{Backend, LibraryReply, LinkReply, Pixels, Reply, StorageStats, Wake};
+use crate::backend::{Backend, CollectionId, LibraryReply, LinkReply, Pixels, PlaylistEdit, Reply, StorageStats, Wake};
 use alert::Alert;
 use integrations::Integrations;
 use mochy_core::lyrics::models::LyricsProvider;
@@ -1453,7 +1453,7 @@ impl Shell {
     fn collection_page(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, main: Rect, content_x: f32, m: &Metrics) {
         let scale = scene.scale();
         let is_closing = self.route.is_none();
-        let Some(page) = (if is_closing { self.closing_route.take() } else { self.route.take() }) else { return };
+        let Some(mut page) = (if is_closing { self.closing_route.take() } else { self.route.take() }) else { return };
         let target = page.cover().and_then(|url| self.images.theme(url)).unwrap_or(SURFACE);
         let fade = |ui: &mut Ui, part: u64, v: f32| ui.anim(sub(id("collection-theme"), part), v, 0.6, Curve::Ease);
         let theme = Color::rgba(fade(ui, 0, target.r), fade(ui, 1, target.g), fade(ui, 2, target.b), 1.0);
@@ -1462,10 +1462,16 @@ impl Shell {
         let col_canvas = self.col_canvas_image;
         let col_key = format!("{:?}", page.opened.id);
         let col_canvas_fade = ui.flag(sub(id("col-canvas-fade"), id(&col_key)), col_canvas.is_some(), if settings_prefs::animations_enabled(&self.settings) { 0.45 } else { 0.0 });
+        // your own playlist's songs can be dragged into a new order, and a drop is saved by song id
+        page.editable = matches!(&page.opened.id, CollectionId::Playlist(pid) if sheet::is_yours(self, pid));
+        let (drag, moved) = page.reorder(ui);
+        if let (Some((song_id, onto)), CollectionId::Playlist(pid)) = (moved, &page.opened.id) {
+            self.backend.playlist(PlaylistEdit::Move { playlist_id: pid.clone(), song_id, onto });
+        }
         let action = {
             let mut covers = Covers::new(&mut self.images, &self.backend, scale);
             page.backdrop(scene, &mut covers, main, theme, col_canvas, col_canvas_fade);
-            let (view, action) = page.view(ui, &mut covers, main, m.corner_top + 4.0, playing_id.as_deref(), sounding);
+            let (view, action) = page.view(ui, &mut covers, main, m.corner_top + 4.0, playing_id.as_deref(), sounding, &drag);
             ui.render(scene, text, view, main);
             page.top_fade(scene, main, theme);
             action
