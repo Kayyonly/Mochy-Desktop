@@ -73,7 +73,7 @@ Mochy Desktop is the computer version of [Mochy Music](https://github.com/realid
 | **Any other Linux (x64)** | `Mochy-<version>-linux-x64.tar.gz` |
 | **Linux on ARM** | Build it yourself, see [How to build it yourself](#how-to-build-it-yourself) |
 
-On a Mac, open the `.dmg` and drag Mochy into Applications. On Linux, the [Linux guide](docs/linux.md) shows how to install each one. The Linux packages don't update themselves, so grab the new one the same way when there's an update.
+On a Mac, open the `.dmg` and drag Mochy into Applications. On Linux, install the `.deb`, `.rpm`, or `.pkg.tar.zst` with your package manager (or unpack the `.tar.gz` into `~/.local/bin`). The Linux packages don't update themselves, so grab the new one the same way when there's an update.
 
 > [!TIP]
 > Only download Mochy from the releases page of this repo. A random link somewhere else could be a modified app, and then your logins would not be safe, pls avoid those.
@@ -101,7 +101,6 @@ Animated album covers are decoded by `ffmpeg`. Without it, covers stay still and
 | `native/src/audio` | Playback. Decoding, the equalizer, gapless and crossfade, and the sound output. |
 | `core` | Everything that isn't drawing. YouTube Music, lyrics, the library, Mochy Link, local files, modules, profiles, updates, Discord and scrobbling. |
 | `scripts` | Build and packaging scripts for Linux, macOS and releases. |
-| `docs` | The [build guide](docs/building.md), the [Linux guide](docs/linux.md), and notes on the tricky parts in `docs/notes`. |
 
 ---
 
@@ -125,7 +124,7 @@ A: Install ffmpeg, see [Animated covers need ffmpeg](#animated-covers-need-ffmpe
 
 **Q: The window doesn't open on Linux**
 
-A: Mochy draws with Vulkan, so your graphics driver needs Vulkan support. The [Linux guide](docs/linux.md#when-something-goes-wrong) walks you through it.
+A: Mochy draws with Vulkan, so your graphics driver needs Vulkan support (`mesa-vulkan-drivers` / `vulkan-radeon` / `vulkan-intel`, or the proprietary NVIDIA driver). If Wayland misbehaves on your compositor, try `WAYLAND_DISPLAY= mochy` to compare under XWayland.
 
 **Q: Where's my data?**
 
@@ -139,7 +138,7 @@ A: Ofc! See [Contributing](#contributing).
 
 ## How to build it yourself
 
-You only need this if you want to change the code or you're on a system without a download (like Linux on ARM). The full guide with every option is in [docs/building.md](docs/building.md).
+You only need this if you want to change the code or you're on a system without a download (like Linux on ARM).
 
 ### What you need
 
@@ -199,8 +198,6 @@ sudo zypper install -y \
   alsa-devel fontconfig-devel libxkbcommon-devel wayland-devel \
   libX11-devel libXcursor-devel libXrandr-devel libXi-devel vulkan-devel
 ```
-
-On another distro, the [build guide](docs/building.md#linux) lists what to look for.
 
 Then build it, or let the helper script install the packages, build Mochy and add it to your app launcher in one go:
 

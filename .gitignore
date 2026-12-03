@@ -36,3 +36,8 @@ desktop.ini
 .env
 .env.*
 *.log
+
+# extra docs and markdown notes, keep only readme tracked
+docs/
+*.md
+!README.md

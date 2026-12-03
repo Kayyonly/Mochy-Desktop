@@ -63,7 +63,7 @@ install_deps() {
       alsa-devel fontconfig-devel libxkbcommon-devel wayland-devel \
       libX11-devel libXcursor-devel libXrandr-devel libXi-devel vulkan-devel
   else
-    echo "Couldn't find apt, dnf, pacman, or zypper. Install the build packages listed in docs/building.md by hand." >&2
+    echo "Couldn't find apt, dnf, pacman, or zypper. Install the build packages listed in README.md by hand." >&2
     exit 1
   fi
 }
