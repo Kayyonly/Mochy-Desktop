@@ -8,6 +8,10 @@ use ring::{digest, hmac};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub const HEADER: &str = "x-mochy-auth";
+// a turned away call says who turned it away, why, and the time there, so the caller only unpairs when its own partner says it doesn't know it
+pub const REFUSED_BY: &str = "x-mochy-id";
+pub const REFUSED_FOR: &str = "x-mochy-reason";
+pub const REFUSED_AT: &str = "x-mochy-time";
 // the header protocol 1 carried the key itself in, only looked for so an old device is told to update instead of being unpaired
 pub const OLD_KEY_HEADER: &str = "x-mochy-key";
 const SCHEME: &str = "v2";
@@ -50,11 +54,12 @@ fn sign(key: &str, text: &str) -> String {
 }
 
 // the header for one call to a paired device, made fresh each time from the url and body it's about to send
-pub fn header(me: &str, key: &str, method: &str, url: &str, body: &[u8]) -> String {
+// skew is how far the other side's clock runs ahead of this one's, learned when it turned a call away for the time
+pub fn header(me: &str, key: &str, method: &str, url: &str, body: &[u8], skew_ms: i64) -> String {
     let parsed = url::Url::parse(url).ok();
     let path = parsed.as_ref().map(|u| percent_decode_path(u.path())).unwrap_or_default();
     let query: HashMap<String, String> = parsed.map(|u| u.query_pairs().into_owned().collect()).unwrap_or_default();
-    let time = now_ms();
+    let time = now_ms() + skew_ms;
     let nonce = random_hex(12);
     let mac = sign(key, &canonical(method, &path, &query, time, &nonce, body));
     format!("{} {} {} {} {}", SCHEME, me, time, nonce, mac)
@@ -67,6 +72,28 @@ pub fn signed_query(id: &str, key: &str, path: &str, expires_at: i64) -> String 
     format!("d={}&e={}&s={}", id, expires_at, mac)
 }
 
+// why a call was turned away, and only unknown means the caller isn't paired here any more
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Unsigned,
+    Clock,
+    Unknown,
+    Signature,
+    Replay,
+}
+
+impl Refusal {
+    pub fn word(self) -> &'static str {
+        match self {
+            Refusal::Unsigned => "unsigned",
+            Refusal::Clock => "clock",
+            Refusal::Unknown => "unknown",
+            Refusal::Signature => "signature",
+            Refusal::Replay => "replay",
+        }
+    }
+}
+
 // one per server, remembering the nonces it has seen so a copied call can't run twice
 #[derive(Default)]
 pub struct Verifier {
@@ -75,30 +102,30 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    // the sender's id when the call checks out against the key key_of gives for that id
-    pub fn verify(&mut self, request: &Request, key_of: impl Fn(&str) -> Option<String>) -> Option<String> {
+    // the sender's id when the call checks out against the key key_of gives for that id, and why not otherwise
+    pub fn verify(&mut self, request: &Request, key_of: impl Fn(&str) -> Option<String>) -> Result<String, Refusal> {
         if request.query.contains_key("s") {
             return verify_link(request, key_of);
         }
-        let header = request.header(HEADER)?;
+        let header = request.header(HEADER).ok_or(Refusal::Unsigned)?;
         let parts: Vec<&str> = header.split(' ').collect();
         if parts.len() != 5 || parts[0] != SCHEME {
-            return None;
+            return Err(Refusal::Unsigned);
         }
         let (id, nonce) = (parts[1], parts[3]);
-        let time: i64 = parts[2].parse().ok()?;
+        let key = key_of(id).ok_or(Refusal::Unknown)?;
+        let time: i64 = parts[2].parse().map_err(|_| Refusal::Unsigned)?;
         if (now_ms() - time).abs() > WINDOW_MS {
-            return None;
+            return Err(Refusal::Clock);
         }
-        let key = key_of(id)?;
         let expected = sign(&key, &canonical(&request.method, &request.path, &request.query, time, nonce, &request.body));
         if !equal_secret(&expected, parts[4]) {
-            return None;
+            return Err(Refusal::Signature);
         }
         // the same call twice is a copy, the first one already ran
         let seen = format!("{}:{}", id, nonce);
         if !self.seen.insert(seen.clone()) {
-            return None;
+            return Err(Refusal::Replay);
         }
         self.order.push_back(seen);
         if self.order.len() > SEEN_KEPT {
@@ -106,19 +133,24 @@ impl Verifier {
                 self.seen.remove(&old);
             }
         }
-        Some(id.to_string())
+        Ok(id.to_string())
     }
 }
 
-fn verify_link(request: &Request, key_of: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let id = request.query.get("d")?;
-    let expires_at: i64 = request.query.get("e")?.parse().ok()?;
+fn verify_link(request: &Request, key_of: impl Fn(&str) -> Option<String>) -> Result<String, Refusal> {
+    let id = request.query.get("d").ok_or(Refusal::Unsigned)?;
+    let expires_at: i64 = request.query.get("e").and_then(|e| e.parse().ok()).ok_or(Refusal::Unsigned)?;
+    let key = key_of(id).ok_or(Refusal::Unknown)?;
     if expires_at < now_ms() {
-        return None;
+        return Err(Refusal::Clock);
     }
-    let key = key_of(id)?;
     let expected = sign(&key, &canonical("GET", &request.path, &HashMap::new(), expires_at, "", &[]));
-    equal_secret(&expected, request.query.get("s")?).then(|| id.clone())
+    let given = request.query.get("s").ok_or(Refusal::Unsigned)?;
+    if equal_secret(&expected, given) {
+        Ok(id.clone())
+    } else {
+        Err(Refusal::Signature)
+    }
 }
 
 // pairing, each side makes a key pair and sends only its public half, written the way java writes one
@@ -171,13 +203,25 @@ mod tests {
 
     #[test]
     fn signed_calls_check_out_once() {
-        let auth = header("phone", "secret", "POST", "http://10.0.0.2:47801/control?b=2&a=1", b"{}");
+        let auth = header("phone", "secret", "POST", "http://10.0.0.2:47801/control?b=2&a=1", b"{}", 0);
         let req = request("POST", "/control", &[("a", "1"), ("b", "2")], &[(HEADER, &auth)], b"{}");
         let mut verifier = Verifier::default();
-        assert_eq!(verifier.verify(&req, |id| (id == "phone").then(|| "secret".to_string())), Some("phone".into()));
-        assert_eq!(verifier.verify(&req, |_| Some("secret".into())), None);
+        assert_eq!(verifier.verify(&req, |id| (id == "phone").then(|| "secret".to_string())), Ok("phone".into()));
+        assert_eq!(verifier.verify(&req, |_| Some("secret".into())), Err(Refusal::Replay));
         let tampered = request("POST", "/control", &[("a", "1"), ("b", "2")], &[(HEADER, &auth)], b"{\"x\":1}");
-        assert_eq!(Verifier::default().verify(&tampered, |_| Some("secret".into())), None);
+        assert_eq!(Verifier::default().verify(&tampered, |_| Some("secret".into())), Err(Refusal::Signature));
+    }
+
+    #[test]
+    fn refusals_say_why() {
+        let auth = header("phone", "secret", "GET", "http://10.0.0.2:47801/hello", b"", 0);
+        let req = request("GET", "/hello", &[], &[(HEADER, &auth)], b"");
+        assert_eq!(Verifier::default().verify(&req, |_| None), Err(Refusal::Unknown));
+        let late = header("phone", "secret", "GET", "http://10.0.0.2:47801/hello", b"", -20 * 60_000);
+        let req = request("GET", "/hello", &[], &[(HEADER, &late)], b"");
+        assert_eq!(Verifier::default().verify(&req, |_| Some("secret".into())), Err(Refusal::Clock));
+        let bare = request("GET", "/hello", &[], &[], b"");
+        assert_eq!(Verifier::default().verify(&bare, |_| Some("secret".into())), Err(Refusal::Unsigned));
     }
 
     #[test]
@@ -186,9 +230,9 @@ mod tests {
         let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
         let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let req = request("GET", "/art/pc1", &pairs, &[], b"");
-        assert_eq!(Verifier::default().verify(&req, |_| Some("secret".into())), Some("phone".into()));
+        assert_eq!(Verifier::default().verify(&req, |_| Some("secret".into())), Ok("phone".into()));
         let other = request("GET", "/art/pc2", &pairs, &[], b"");
-        assert_eq!(Verifier::default().verify(&other, |_| Some("secret".into())), None);
+        assert_eq!(Verifier::default().verify(&other, |_| Some("secret".into())), Err(Refusal::Signature));
     }
 
     #[test]

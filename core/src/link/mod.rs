@@ -34,6 +34,28 @@ const MIN_SYNC_GAP_MS: i64 = 90_000;
 // and at least this often while both are around
 const AUTO_SYNC_GAP_MS: i64 = 15 * 60_000;
 const CONTROLLER_QUIET_MS: i64 = 12_000;
+// a device too old to say why it refused a call is only taken as unlinked after this many refusals over this long
+const OLD_STRIKES: u32 = 3;
+const OLD_STRIKE_SPAN_MS: i64 = 10 * 60_000;
+
+// what to do after a device turned a hello away
+enum Turned {
+    Retry,
+    Unlinked,
+    Elsewhere,
+}
+
+// a file name ending for what the phone said the song is, m4a when it didn't say
+fn extension_for(mime: &str) -> &'static str {
+    match mime.split(';').next().unwrap_or_default().trim() {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/ogg" => "ogg",
+        "audio/opus" => "opus",
+        "audio/wav" | "audio/x-wav" => "wav",
+        _ => "m4a",
+    }
+}
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -241,9 +263,15 @@ pub struct LinkHub {
     watchers: AtomicI32,
     sync_status: RwLock<HashMap<String, SyncStatus>>,
     syncing: Mutex<HashSet<String>>,
+    // devices that came back since the last heartbeat, synced at the next one
+    returned: Mutex<HashSet<String>>,
     revision: AtomicI64,
     controller: RwLock<Option<(String, i64)>>,
     verifier: std::sync::Mutex<auth::Verifier>,
+    // how far each device's clock runs ahead of this one's, learned when it turned a call away for the time
+    skews: std::sync::Mutex<HashMap<String, i64>>,
+    // turned away by a device too old to say why, how many times in a row and since when
+    strikes: std::sync::Mutex<HashMap<String, (u32, i64)>>,
     // the device's library sum at its last good sync, to tell whether there's anything new to pull
     synced_lib: RwLock<HashMap<String, String>>,
     client: reqwest::Client,
@@ -425,6 +453,9 @@ impl LinkHub {
             revision: AtomicI64::new(now_ms()),
             controller: RwLock::new(None),
             verifier: std::sync::Mutex::new(auth::Verifier::default()),
+            skews: std::sync::Mutex::new(HashMap::new()),
+            returned: Mutex::new(HashSet::new()),
+            strikes: std::sync::Mutex::new(HashMap::new()),
             synced_lib: RwLock::new(HashMap::new()),
             client,
             slow,
@@ -659,18 +690,19 @@ impl LinkHub {
     // the server
 
     // the paired device that signed this call, none when the signature doesn't check out against any key
-    async fn device_for(&self, req: &Request) -> Option<PairedDevice> {
+    async fn device_for(&self, req: &Request) -> Result<PairedDevice, auth::Refusal> {
         let store = self.store.read().await;
         let key_of = |id: &str| store.devices.iter().find(|d| d.id == id).map(|d| d.key.clone());
-        let id = self.verifier.lock().ok()?.verify(req, key_of)?;
-        store.devices.iter().find(|d| d.id == id).cloned()
+        let id = self.verifier.lock().map_err(|_| auth::Refusal::Signature)?.verify(req, key_of)?;
+        store.devices.iter().find(|d| d.id == id).cloned().ok_or(auth::Refusal::Unknown)
     }
 
-    // a call to a paired device signed with the key both sides worked out at pairing, a post when there's a body
-    fn signed(&self, client: &reqwest::Client, url: String, key: &str, body: Option<&Value>) -> reqwest::RequestBuilder {
+    // a call to a paired device signed with the key both sides worked out at pairing, on its clock, a post when there's a body
+    fn signed(&self, client: &reqwest::Client, url: String, (id, key): (&str, &str), body: Option<&Value>) -> reqwest::RequestBuilder {
         let bytes = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
         let method = if bytes.is_some() { "POST" } else { "GET" };
-        let header = auth::header(&self.me, key, method, &url, bytes.as_deref().unwrap_or_default());
+        let skew = self.skews.lock().ok().and_then(|s| s.get(id).copied()).unwrap_or(0);
+        let header = auth::header(&self.me, key, method, &url, bytes.as_deref().unwrap_or_default(), skew);
         let request = match bytes {
             Some(b) => client.post(url).header("Content-Type", "application/json; charset=utf-8").body(b),
             None => client.get(url),
@@ -683,8 +715,15 @@ impl LinkHub {
         if req.header(auth::OLD_KEY_HEADER).is_some() {
             return Response::status(426, "update mochy on that device");
         }
-        let Some(device) = self.device_for(&req).await else {
-            return Response::status(401, "not paired");
+        let device = match self.device_for(&req).await {
+            Ok(device) => device,
+            Err(refusal) => {
+                let mut answer = Response::status(401, "not paired");
+                answer.headers.push((auth::REFUSED_BY.into(), self.me.clone()));
+                answer.headers.push((auth::REFUSED_FOR.into(), refusal.word().into()));
+                answer.headers.push((auth::REFUSED_AT.into(), now_ms().to_string()));
+                return answer;
+            }
         };
         self.seen(&device.id).await;
         let path = req.path.clone();
@@ -1004,6 +1043,8 @@ impl LinkHub {
             self.save().await;
         }
         if !was_around {
+            // every time the device comes back, its library and this one's catch up at the next heartbeat
+            self.returned.lock().await.insert(id.to_string());
             self.changed();
             self.on_arrival(id).await;
         }
@@ -1060,7 +1101,7 @@ impl LinkHub {
     // a phone hears about it straight away, and this side forgets the device either way
     pub async fn unlink(&self, id: &str) {
         if let Some(live) = self.live_device(id).await {
-            let _ = self.signed(&self.client, format!("{}/unlink", live.base()), &live.key, Some(&json!({}))).send().await;
+            let _ = self.signed(&self.client, format!("{}/unlink", live.base()), (&live.id, &live.key), Some(&json!({}))).send().await;
         }
         self.forget(id).await;
     }
@@ -1383,19 +1424,28 @@ impl LinkHub {
         }
         for (host, port) in targets {
             let url = format!("{}/hello?port={}&kind={}", base_url(&host, port), my_port, KIND);
-            match self.signed(&self.client, url, &device.key, None).timeout(Duration::from_secs(6)).send().await {
-                Ok(r) if r.status().as_u16() == 200 => {
-                    let hello: Value = r.json().await.unwrap_or(Value::Null);
-                    self.mark_live(id, &host, port, Some(&hello)).await;
-                    return Some(hello);
+            // a clock found to be off is put right and asked once more straight away
+            for _ in 0..2 {
+                match self.signed(&self.client, url.clone(), (&device.id, &device.key), None).timeout(Duration::from_secs(6)).send().await {
+                    Ok(r) if r.status().as_u16() == 200 => {
+                        if let Ok(mut strikes) = self.strikes.lock() {
+                            strikes.remove(id);
+                        }
+                        let hello: Value = r.json().await.unwrap_or(Value::Null);
+                        self.mark_live(id, &host, port, Some(&hello)).await;
+                        return Some(hello);
+                    }
+                    Ok(r) if r.status().as_u16() == 401 => match self.refused(&device, &r) {
+                        Turned::Retry => continue,
+                        Turned::Unlinked => {
+                            self.forget(id).await;
+                            self.emit("link://toast", json!({ "message": format!("{} unlinked this computer", device.name) }));
+                            return None;
+                        }
+                        Turned::Elsewhere => break,
+                    },
+                    _ => break,
                 }
-                // the other side unlinked this computer while they were apart
-                Ok(r) if r.status().as_u16() == 401 => {
-                    self.forget(id).await;
-                    self.emit("link://toast", json!({ "message": format!("{} unlinked this computer", device.name) }));
-                    return None;
-                }
-                _ => continue,
             }
         }
         let was = self.live_device(id).await.is_some();
@@ -1405,6 +1455,40 @@ impl LinkHub {
         }
         self.changed();
         None
+    }
+
+    // what a 401 means, only the paired device itself saying it doesn't know this computer unpairs, anything else at that address is someone else or a passing problem
+    fn refused(&self, device: &PairedDevice, answer: &reqwest::Response) -> Turned {
+        let header = |name: &str| answer.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let Some(by) = header(auth::REFUSED_BY) else { return self.strike(&device.id) };
+        if by != device.id {
+            // the address now belongs to another device, so it's looked for by its id instead
+            return Turned::Elsewhere;
+        }
+        match header(auth::REFUSED_FOR).as_deref() {
+            Some("unknown") => Turned::Unlinked,
+            Some("clock") => {
+                let Some(there) = header(auth::REFUSED_AT).and_then(|t| t.parse::<i64>().ok()) else { return Turned::Elsewhere };
+                if let Ok(mut skews) = self.skews.lock() {
+                    skews.insert(device.id.clone(), there - now_ms());
+                }
+                Turned::Retry
+            }
+            _ => Turned::Elsewhere,
+        }
+    }
+
+    // a device too old to say why it turned a call away only counts as unlinked after three in a row over ten minutes, never from one
+    fn strike(&self, id: &str) -> Turned {
+        let Ok(mut strikes) = self.strikes.lock() else { return Turned::Elsewhere };
+        let now = now_ms();
+        let (count, since) = strikes.entry(id.to_string()).or_insert((0, now));
+        *count += 1;
+        if *count >= OLD_STRIKES && now - *since >= OLD_STRIKE_SPAN_MS {
+            strikes.remove(id);
+            return Turned::Unlinked;
+        }
+        Turned::Elsewhere
     }
 
     // a like or a playlist edit comes over within a heartbeat, while plays alone wait for the longer gap
@@ -1421,7 +1505,8 @@ impl LinkHub {
             hello.get("lib").and_then(|v| v.as_str()).map(|l| Some(l.to_string()) != mark).unwrap_or(false)
         };
         let ours = head > device.pushed_seq;
-        if device.last_sync_at == 0 || since > AUTO_SYNC_GAP_MS || ((lib_changed || ours) && since > MIN_SYNC_GAP_MS) {
+        let came_back = self.returned.lock().await.remove(id);
+        if came_back || device.last_sync_at == 0 || since > AUTO_SYNC_GAP_MS || ((lib_changed || ours) && since > MIN_SYNC_GAP_MS) {
             let _ = self.sync(id).await;
         }
     }
@@ -1477,7 +1562,7 @@ impl LinkHub {
             let playlists = self.library.own_playlists().await;
             if !entries.is_empty() || !extra.is_empty() || !playlists.is_empty() {
                 let body = snapshot::changes_body(&entries, &songs, &extra, &playlists);
-                let sent = self.signed(&self.client, format!("{}/changes", base), &live.key, Some(&body)).send().await;
+                let sent = self.signed(&self.client, format!("{}/changes", base), (&live.id, &live.key), Some(&body)).send().await;
                 match sent {
                     Ok(r) if r.status().is_success() => {
                         summary.push(format!("sent {} changes", entries.len() + extra.len()));
@@ -1492,7 +1577,7 @@ impl LinkHub {
             let window = if first { 365 } else { 120 };
             let events_since = device.events_mark.max(now_ms() - window * 86_400_000);
             let remote = if device.kind == KIND {
-                let r = self.signed(&self.slow, format!("{}/library.json", base), &live.key, None).send().await.map_err(|e| e.to_string())?;
+                let r = self.signed(&self.slow, format!("{}/library.json", base), (&live.id, &live.key), None).send().await.map_err(|e| e.to_string())?;
                 if r.status().as_u16() == 403 {
                     None
                 } else {
@@ -1500,7 +1585,7 @@ impl LinkHub {
                     Some(snapshot::read_json(&v, id))
                 }
             } else {
-                let r = self.signed(&self.slow, format!("{}/library", base), &live.key, None).send().await.map_err(|e| e.to_string())?;
+                let r = self.signed(&self.slow, format!("{}/library", base), (&live.id, &live.key), None).send().await.map_err(|e| e.to_string())?;
                 if r.status().as_u16() == 403 {
                     None
                 } else if !r.status().is_success() {
@@ -1566,7 +1651,7 @@ impl LinkHub {
 
     // the song files the device can hand over, named from its library when there is one
     async fn pull_files(&self, id: &str, base: &str, key: &str, songs: Option<&HashMap<String, SongItem>>) {
-        let Ok(r) = self.signed(&self.client, format!("{}/files", base), key, None).send().await else { return };
+        let Ok(r) = self.signed(&self.client, format!("{}/files", base), (id, key), None).send().await else { return };
         let Ok(list) = r.json::<Vec<Value>>().await else { return };
         let known: HashMap<String, SongItem> = match songs {
             Some(s) => s.clone(),
@@ -1609,6 +1694,40 @@ impl LinkHub {
         let live = self.live_device(device_id).await?;
         let signed = auth::signed_query(&self.me, &live.key, &http::percent_decode_path(path), now_ms() + auth::LINK_GOOD_FOR_MS);
         Some(format!("{}{}?{}", live.base(), path, signed))
+    }
+
+    // copies a song living on a paired phone into this computer's music folder, so it plays here with the phone away, and says what happened
+    pub async fn save_file(&self, device_id: &str, song: &SongItem) -> Result<String, String> {
+        let url = self.file_url(device_id, &format!("/file/{}", song.id)).await.ok_or("The phone isn't around right now. Open Mochy there and try again.")?;
+        let answer = self.stream.get(&url).send().await.map_err(|_| "Couldn't reach the phone. Try again in a moment.")?;
+        if !answer.status().is_success() {
+            return Err("The phone wouldn't hand this song over. Check that sharing songs is on there.".into());
+        }
+        let mime = answer.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let bytes = answer.bytes().await.map_err(|_| "The download stopped partway. Try again.")?;
+
+        let mut settings = self.library.get_settings().await;
+        let folder = match settings.shared_folders.first() {
+            Some(first) => PathBuf::from(first),
+            None => {
+                let made = dirs::audio_dir().or_else(|| dirs::home_dir().map(|h| h.join("Music"))).ok_or("Couldn't find a music folder on this computer.")?.join("Mochy");
+                settings.shared_folders.push(made.to_string_lossy().into_owned());
+                self.library.update_settings(settings.clone()).await;
+                made
+            }
+        };
+        tokio::fs::create_dir_all(&folder).await.map_err(|_| "Couldn't make the music folder.")?;
+        let stem: String = format!("{} - {}", song.artist_names(), song.title).chars().map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
+        let ext = extension_for(&mime);
+        let mut path = folder.join(format!("{stem}.{ext}"));
+        let mut n = 2;
+        while path.exists() {
+            path = folder.join(format!("{stem} ({n}).{ext}"));
+            n += 1;
+        }
+        tokio::fs::write(&path, &bytes).await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
+        self.local.rescan(settings.shared_folders.clone()).await;
+        Ok(format!("Saved \u{201c}{}\u{201d} to this computer.", song.title))
     }
 
     pub fn stream_client(&self) -> &reqwest::Client {
@@ -1660,7 +1779,7 @@ impl LinkHub {
         let live = self.live_device(&target.0).await.ok_or_else(|| format!("{} isn't around", target.1))?;
         let url = format!("{}{}", live.base(), path);
         let r = self
-            .signed(&self.client, url, &live.key, body.as_ref())
+            .signed(&self.client, url, (&live.id, &live.key), body.as_ref())
             .timeout(Duration::from_secs(8))
             .send()
             .await

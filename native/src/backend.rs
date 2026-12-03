@@ -229,6 +229,8 @@ pub enum LinkReply {
     PairingResult(Result<PairingView, String>),
     SyncResult { id: String, result: Result<String, String> },
     RemoteError(String),
+    // the steered phone's settings as it sends them, each with its section, title, type, value and options or range
+    RemoteSettings(Vec<Value>),
 }
 
 enum Request {
@@ -247,6 +249,8 @@ enum Request {
     SetPlaylistCover { playlist_id: String, cover: Option<String> },
     PickPlaylistCover { playlist_id: String },
     PickPicture,
+    // a song living on a paired phone, copied into this computer's music folder
+    SaveFromDevice(SongItem),
     ToggleLike(SongItem),
     Playlist(PlaylistEdit),
     RecordPlay(SongItem),
@@ -271,6 +275,8 @@ enum Request {
     LinkRemoteWatch(bool),
     LinkRemoteCommand { action: String, position: Option<f64> },
     LinkRemoteQueue { action: String, index: i64 },
+    // the steered phone's own settings, and one of them changed when there's a key and a value
+    LinkRemoteSettings(Option<(String, Value)>),
     LinkRemotePlay { songs: Vec<SongItem>, index: usize, position: f64, mode: String, title: Option<String> },
     LinkUpdatePlayer(PlayerMirror),
     NowPlaying(Accounts, Listen),
@@ -471,7 +477,7 @@ impl Backend {
                                     }
                                     // a module that plays songs gets the first go, and youtube plays what none of them have
                                     let sources: Vec<Module> = mods.read().await.iter().filter(|m| m.enabled && m.plays_songs()).cloned().collect();
-                                    let mut result = None;
+                                    let mut result = linked_or_local(&innertube, &link, &local, &song).await;
                                     if song.source.is_none() {
                                         for module in &sources {
                                             if let Some(found) = modules::find_stream(&innertube.http, module, &track_of(&song)).await {
@@ -527,6 +533,14 @@ impl Backend {
                                         wake();
                                     }
                                     None
+                                }
+                                Request::SaveFromDevice(song) => {
+                                    let device = song.source.as_deref().and_then(|s| s.strip_prefix("link:")).unwrap_or_default().to_string();
+                                    let note = link.save_file(&device, &song).await.unwrap_or_else(|e| e);
+                                    // the music folder may have just been made and added, and the shell's copy of the settings has to know
+                                    let _ = outgoing.send(Reply::Settings(library.get_settings().await));
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    Some(Reply::Toast(note))
                                 }
                                 Request::PickPicture => {
                                     let picked = crate::system::pick_file("Choose a playlist cover", "Pictures", &["png", "jpg", "jpeg", "webp"]).await;
@@ -735,6 +749,21 @@ impl Backend {
                                     link.poll_remote().await;
                                     if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
                                         wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkRemoteSettings(change) => {
+                                    let body = change.map(|(key, value)| json!({ "key": key, "value": value }));
+                                    match link.remote_call("/settings", body).await {
+                                        Ok(answer) => {
+                                            let list = answer.get("settings").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                            if link_outgoing.send(LinkReply::RemoteSettings(list)).is_ok() {
+                                                wake();
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = link_outgoing.send(LinkReply::RemoteError(e));
+                                        }
                                     }
                                     None
                                 }
@@ -1034,6 +1063,10 @@ impl Backend {
         let _ = self.requests.send(Request::SetPlaylistCover { playlist_id, cover });
     }
 
+    pub fn save_from_device(&self, song: SongItem) {
+        let _ = self.requests.send(Request::SaveFromDevice(song));
+    }
+
     // a picture for a playlist that doesn't exist yet, cropped once the playlist is made
     pub fn pick_picture(&self) {
         let _ = self.requests.send(Request::PickPicture);
@@ -1130,6 +1163,11 @@ impl Backend {
 
     pub fn link_remote_command(&self, action: &str, position: Option<f64>) {
         let _ = self.requests.send(Request::LinkRemoteCommand { action: action.to_string(), position });
+    }
+
+    // the steered phone's settings, or one of them set to a new value first
+    pub fn link_remote_settings(&self, change: Option<(String, Value)>) {
+        let _ = self.requests.send(Request::LinkRemoteSettings(change));
     }
 
     pub fn link_remote_queue(&self, action: &str, index: i64) {
@@ -1505,6 +1543,51 @@ fn track_of(song: &SongItem) -> modules::Track {
 }
 
 // a module's stream downloads the same way as youtube's, it just never asks youtube for a fresh link
+// a song living on a paired phone plays from the phone over the wi-fi, and a file on this computer straight from the disk, while anything else is youtube's
+async fn linked_or_local(innertube: &Arc<InnerTube>, link: &LinkHub, local: &LocalMusic, song: &SongItem) -> Option<Result<Playable, String>> {
+    let source = song.source.as_deref()?;
+    let duration = song.duration.map(|d| d as f64);
+    if let Some(device_id) = source.strip_prefix("link:") {
+        let Some(url) = link.file_url(device_id, &format!("/file/{}", song.id)).await else {
+            return Some(Err("This song lives on a phone that isn't around right now. Open Mochy there and try again.".into()));
+        };
+        let mut playable = start_module_stream(innertube, &song.id, modules::Found { url, format: String::new(), module: "Mochy Link".into() });
+        playable.duration = duration;
+        return Some(Ok(playable));
+    }
+    if source != "local" {
+        return None;
+    }
+    let Some(track) = local.get(&song.id).await else {
+        return Some(Err("Couldn't find this song's file on this computer any more.".into()));
+    };
+    let ext = Path::new(&track.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_uppercase();
+    let file_size = std::fs::metadata(&track.path).ok().map(|m| m.len());
+    let buffer = StreamBuffer::new();
+    let fill = buffer.clone();
+    tokio::spawn(async move {
+        match tokio::fs::read(&track.path).await {
+            Ok(bytes) => {
+                fill.set_total(bytes.len() as u64);
+                fill.push(&bytes);
+                fill.finish(true);
+            }
+            Err(_) => fill.finish(false),
+        }
+    });
+    let meta = StreamMeta {
+        provider: "Local file".into(),
+        codec: if ext.is_empty() { "FILE".into() } else { ext },
+        mime: None,
+        sample_rate: None,
+        bitrate: None,
+        loudness_db: None,
+        file_size,
+        media_id: song.id.clone(),
+    };
+    Some(Ok(Playable { buffer, duration, loudness_db: None, meta }))
+}
+
 fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules::Found) -> Playable {
     let provider = if found.module.is_empty() { "Module".into() } else { found.module.clone() };
     let codec = if found.format.is_empty() { "MODULE".into() } else { found.format.to_uppercase() };

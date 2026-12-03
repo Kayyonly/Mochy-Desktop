@@ -299,6 +299,11 @@ fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_
         Category::Advanced => render_advanced(shell, ui, dirty, reset_defaults),
         Category::Experimental => render_experimental(shell, ui),
     };
+    // a steered phone's settings come first and this computer's own sit greyed out under them
+    let body = match shell.steering_remote_name().filter(|_| shell.steer.is_some()) {
+        Some(phone) => col().w_full().child(super::settings_remote::render(shell, ui, &phone)).child(super::settings_remote::dead(body)),
+        None => body,
+    };
     col().scroll_y(scroll_id).grow(1.0).min_w(0.0).h_full().pad(64.0, 44.0, 48.0, 40.0).child(body)
 }
 
@@ -394,7 +399,7 @@ pub(super) fn action_pill<'a>(ui: &mut Ui, me: Id, label: impl Into<std::borrow:
 pub(super) fn slider_row<'a>(
     ui: &mut Ui,
     me: Id,
-    title: &'static str,
+    title: impl Into<std::borrow::Cow<'a, str>>,
     val_label: String,
     value: f32,
     min: f32,

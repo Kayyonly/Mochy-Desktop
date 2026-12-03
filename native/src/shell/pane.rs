@@ -46,7 +46,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         PaneTab::Lyrics => {
             let look = pane_lyrics(shell);
             if let Some(t) = lyrics::clicked_time(ui, &look, &shell.lyrics) {
-                shell.player.seek(t);
+                shell.seek(t);
             }
             let sung = lyrics::sung_line(&shell.lyrics, shell.clock);
             lyrics::follow(ui, &look, &shell.lyrics, sung);

@@ -31,8 +31,8 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .clip()
         .child(art)
         .child(div().absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).bg(Color::BLACK.with_alpha(breath * (0.3 + 0.25 * pulse))));
-    let duration = shell.player.duration();
-    let progress = if duration > 0.0 { (shell.player.position() / duration) as f32 } else { 0.0 };
+    let duration = shell.duration();
+    let progress = if duration > 0.0 { (shell.position() / duration) as f32 } else { 0.0 };
 
     let chip_id = id("pill-chip");
     let chip_glow = hover(ui, chip_id);

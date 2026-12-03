@@ -4,6 +4,7 @@ use super::alert::{Alert, AlertAction};
 use super::settings_prefs::{animated_covers_enabled, autoplay_enabled, canvas_high_quality, crossfade_secs, high_quality_stream, pref_bool, pref_f32, yt_video_enabled};
 use super::{LyricsState, Shell};
 use crate::backend::Playable;
+use mochy_core::link::RemoteView;
 use mochy_core::youtube::models::{NextResult, SongItem, YTItem};
 use std::collections::HashSet;
 
@@ -114,6 +115,10 @@ impl Shell {
 
     // the song menu's play next puts the song right after the one playing, in the shuffled order and the original one alike
     pub(crate) fn play_next(&mut self, song: SongItem) {
+        // the steered phone's queue is the one on screen, so the song goes there
+        if self.steer.is_some() {
+            return self.backend.link_remote_play(vec![song], 0, 0.0, "next", None);
+        }
         let at = (self.index + 1).min(self.queue.len());
         self.queue.insert(at, song.clone());
         if let Some(original) = self.unshuffled.as_mut() {
@@ -122,6 +127,9 @@ impl Shell {
     }
 
     pub(crate) fn add_to_queue(&mut self, song: SongItem) {
+        if self.steer.is_some() {
+            return self.backend.link_remote_play(vec![song], 0, 0.0, "queue", None);
+        }
         self.queue.push(song.clone());
         if let Some(original) = self.unshuffled.as_mut() {
             original.push(song);
@@ -183,6 +191,9 @@ impl Shell {
     // youtube's radio for the playing song takes over everything after it, and the song itself plays on undisturbed
     pub(crate) fn start_radio(&mut self) {
         let Some(song) = self.current.clone() else { return };
+        if self.steer.is_some() {
+            return self.pick(song);
+        }
         self.backend.next(&song.id);
         self.play.radio = Some(Radio { seed: song.id.clone(), continuation: None });
         self.play.more_pending = true;
@@ -275,6 +286,9 @@ impl Shell {
     }
 
     pub fn toggle_play(&mut self) {
+        if self.steered().is_some() {
+            return self.backend.link_remote_command("toggle", None);
+        }
         if self.current.is_none() {
             return;
         }
@@ -288,6 +302,9 @@ impl Shell {
     }
 
     pub fn next(&mut self) {
+        if self.steered().is_some() {
+            return self.backend.link_remote_command("next", None);
+        }
         if self.index + 1 < self.queue.len() {
             self.play_index(self.index + 1);
         } else if autoplay_enabled(&self.settings) && self.current.is_some() {
@@ -297,6 +314,9 @@ impl Shell {
     }
 
     pub fn previous(&mut self) {
+        if self.steered().is_some() {
+            return self.backend.link_remote_command("previous", None);
+        }
         if self.player.position() > RESTART_AFTER || self.index == 0 {
             self.player.seek(0.0);
         } else {
@@ -305,7 +325,44 @@ impl Shell {
     }
 
     pub fn playing(&self) -> bool {
+        if let Some(remote) = self.steered() {
+            return remote.playing;
+        }
         self.current.is_some() && !self.player.paused() && (self.player.has_song() || self.play.want_now.is_some())
+    }
+
+    // the phone this computer steers, while the player shows it
+    pub(crate) fn steered(&self) -> Option<&RemoteView> {
+        self.steer.as_ref()?;
+        self.link_state.as_ref()?.remote.as_ref()
+    }
+
+    // where the song the player shows has got to, this computer's or the steered phone's
+    pub(crate) fn position(&self) -> f64 {
+        self.steered().map_or_else(|| self.player.position(), super::steer::position)
+    }
+
+    pub(crate) fn duration(&self) -> f64 {
+        self.steered().map_or_else(|| self.player.duration(), |r| r.duration)
+    }
+
+    pub(crate) fn seek(&mut self, to: f64) {
+        if self.steered().is_some() {
+            return self.backend.link_remote_command("seek", Some(to));
+        }
+        self.player.seek(to);
+    }
+
+    // a click on a queue row plays that song, here or on the steered phone
+    pub(crate) fn play_queued(&mut self, row: usize) {
+        match self.steer.as_ref() {
+            Some(steer) => {
+                if let Some(spot) = steer.spot(row) {
+                    self.backend.link_remote_queue("jump", spot);
+                }
+            }
+            None => self.play_index(row),
+        }
     }
 
     pub(crate) fn accept_stream(&mut self, song_id: String, result: Result<Playable, String>) {
@@ -406,7 +463,7 @@ impl Shell {
 
     // the audio clock moves in callback sized steps, so this one runs on the frame clock and leans gently toward it and the lyrics' sweep never stutters
     pub(crate) fn tick_clock(&mut self, now: f32) {
-        let heard = self.player.position();
+        let heard = self.position();
         let guess = if self.playing() { self.clock + (now - self.clock_at).clamp(0.0, 0.1) as f64 } else { heard };
         self.clock = if (guess - heard).abs() > 0.15 { heard } else { guess + (heard - guess) * 0.08 };
         self.clock_at = now;

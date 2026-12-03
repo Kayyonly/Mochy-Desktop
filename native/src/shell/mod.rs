@@ -20,10 +20,12 @@ mod settings;
 mod settings_integrations;
 mod settings_modules;
 mod settings_prefs;
+mod settings_remote;
 mod playlist_form;
 mod sheet;
 mod sleep_timer;
 mod song_details;
+mod steer;
 mod rail;
 mod toast;
 mod transition_picture;
@@ -131,6 +133,10 @@ pub struct Shell {
     pub queued_stream_meta: Option<crate::backend::StreamMeta>,
     // the phone's sheet for making a playlist or changing one of yours
     pub playlist_form: playlist_form::PlaylistForm,
+    // this computer's own queue set aside while the player shows the phone it steers
+    pub steer: Option<steer::Steer>,
+    // the steered phone's own settings, shown at the top of the settings window
+    pub phone_settings: settings_remote::PhoneSettings,
     // the playhead the lyrics follow, smoothed onto the frame clock, and when it was last worked out
     clock: f64,
     clock_at: f32,
@@ -291,6 +297,8 @@ impl Shell {
             stream_meta: None,
             queued_stream_meta: None,
             playlist_form: playlist_form::PlaylistForm::default(),
+            steer: None,
+            phone_settings: settings_remote::PhoneSettings::default(),
             clock: 0.0,
             clock_at: 0.0,
             full_progress: None,
@@ -343,6 +351,7 @@ impl Shell {
     pub fn open_settings(&mut self, cat: Option<&str>, sub: Option<&str>) {
         let target = cat.and_then(settings_prefs::Category::from_str).unwrap_or(self.settings_ui.category);
         self.settings_ui.open_at(target, &self.backend);
+        self.phone_settings.reopened();
         if let Some(s) = sub {
             match (target, s) {
                 (settings_prefs::Category::AudioLab, "eq") => self.settings_ui.audio_lab_sub = Some("eq"),
@@ -383,6 +392,9 @@ impl Shell {
     }
 
     pub(crate) fn current_liked(&self) -> bool {
+        if let Some(remote) = self.steered() {
+            return remote.liked;
+        }
         self.current.as_ref().is_some_and(|s| self.liked_ids.contains(&s.id))
     }
 
@@ -391,6 +403,10 @@ impl Shell {
     }
 
     pub(crate) fn push_player_mirror(&mut self, force: bool) {
+        // while the player shows the steered phone, what it shows isn't this computer's to tell anyone
+        if self.steer.is_some() {
+            return;
+        }
         let now = self.clock_at;
         let song_id = self.current.as_ref().map(|s| s.id.as_str()).unwrap_or("");
         let mut sig = (self.playing() as u64) ^ ((self.index as u64) << 2) ^ ((self.queue.len() as u64) << 16) ^ ((self.current_liked() as u64) << 1);
@@ -680,9 +696,13 @@ impl Shell {
         let link_events: Vec<LinkReply> = self.backend.link_replies().collect();
         for ev in link_events {
             match ev {
-                LinkReply::State(state) => self.link_state = Some(state),
+                LinkReply::State(state) => {
+                    self.link_state = Some(state);
+                    steer::follow(self);
+                }
                 LinkReply::Command(cmd) => remote::handle_command(self, cmd),
                 LinkReply::Toast(msg) | LinkReply::RemoteError(msg) => self.toast(msg),
+                LinkReply::RemoteSettings(list) => self.phone_settings.arrived(list),
                 LinkReply::PairResult(Ok(dev)) => {
                     self.settings_ui.devices.on_paired(dev.name.clone());
                     self.toast(format!("Paired with {}.", dev.name));
@@ -1140,7 +1160,7 @@ impl Shell {
         if ui.clicked(id("fp-seek")) {
             if let (Some(r), Some((x, _))) = (ui.rect(id("fp-seek")), ui.input.pointer) {
                 let at = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64;
-                self.player.seek(at * self.player.duration());
+                self.seek(at * self.duration());
             }
         }
         if ui.clicked(id("fp-queue")) {
@@ -1156,7 +1176,7 @@ impl Shell {
             self.repeat = !self.repeat;
         }
         if let Some(i) = (0..self.queue.len()).find(|i| ui.clicked(id_at("fpq-row", *i))) {
-            self.play_index(i);
+            self.play_queued(i);
         }
         if ui.clicked(id("corner-toggle")) {
             self.sidebar_open = !self.sidebar_open;
@@ -1180,11 +1200,11 @@ impl Shell {
         if ui.clicked(id("pill-seek")) {
             if let (Some(r), Some((x, _))) = (ui.rect(id("pill-seek")), ui.input.pointer) {
                 let at = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64;
-                self.player.seek(at * self.player.duration());
+                self.seek(at * self.duration());
             }
         }
         if let Some(i) = (0..self.queue.len()).find(|i| ui.clicked(id_at("queue-row", *i))) {
-            self.play_index(i);
+            self.play_queued(i);
         }
         if ui.clicked(id("pill-shuffle")) {
             self.set_shuffle(!self.shuffle);

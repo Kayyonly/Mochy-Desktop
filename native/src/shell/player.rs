@@ -360,7 +360,7 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
             bloom_shader: shell.lyrics_bloom.clone(),
             };
         if let Some(t) = lyrics::clicked_time(ui, &look, &shell.lyrics) {
-            shell.player.seek(t);
+            shell.seek(t);
         }
         let sung = lyrics::sung_line(&shell.lyrics, shell.clock);
         lyrics::follow(ui, &look, &shell.lyrics, sung);
@@ -408,7 +408,7 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
     };
     let pad_x = (cw * 0.11).clamp(36.0, 96.0);
     let title_size = (cw * 0.042).clamp(22.0, 34.0);
-    let (position, duration) = (shell.player.position(), shell.player.duration());
+    let (position, duration) = (shell.position(), shell.duration());
     let progress = if duration > 0.0 { (position / duration) as f32 } else { 0.0 };
 
     let seek = id("fp-seek");
