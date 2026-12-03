@@ -37,10 +37,17 @@ lindera = { version = "7.2", default-features = false, features = ["embed-ipadic
 pinyin = "0.11"
 # lyrics sometimes use look-alike radical characters (⼆⼈ for 二人), and nfkc turns them back into the kanji the dictionary knows
 unicode-normalization = "0.1"
+
+# the clipboard and file pickers are the desktop's own; the android build goes without them for now (see src/system.rs)
+[target.'cfg(not(target_os = "android"))'.dependencies]
 # share copies a song's link as text only, so the image support it brings by default stays off
 arboard = { version = "3", default-features = false }
 # file dialog for choosing a playlist cover picture, and xdg-portal avoids pulling gtk or wayland on linux
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+
+# on a phone the window is android's NativeActivity, which winit starts the app inside
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", features = ["android-native-activity"] }
 
 [target.'cfg(windows)'.build-dependencies]
 # the exe's icon in explorer and the taskbar

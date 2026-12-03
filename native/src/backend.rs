@@ -642,8 +642,8 @@ impl Backend {
                                     None
                                 }
                                 Request::PickMusicFolder => {
-                                    if let Some(folder) = rfd::AsyncFileDialog::new().set_title("Add a music folder").pick_folder().await {
-                                        let path = folder.path().to_string_lossy().into_owned();
+                                    if let Some(folder) = crate::system::pick_folder("Add a music folder").await {
+                                        let path = folder.to_string_lossy().into_owned();
                                         let mut s = library.get_settings().await;
                                         if !s.shared_folders.contains(&path) {
                                             s.shared_folders.push(path);
@@ -1354,13 +1354,7 @@ fn song_count_label(count: usize) -> String {
 
 // asks the user for a picture, crops it to a 720px square in playlist_covers, and updates the library
 async fn pick_and_save_cover(library: &Library, playlist_id: &str, out: &mpsc::Sender<LibraryReply>, wake: &Wake) {
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title("Choose a playlist cover")
-        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp"])
-        .pick_file()
-        .await;
-    let Some(file) = picked else { return };
-    let source = file.path().to_path_buf();
+    let Some(source) = crate::system::pick_file("Choose a playlist cover", "Pictures", &["png", "jpg", "jpeg", "webp"]).await else { return };
     let covers_dir = library.covers_dir();
     let pid = playlist_id.to_string();
     let saved = tokio::task::spawn_blocking(move || save_picked_cover(&covers_dir, &pid, &source))
@@ -1470,17 +1464,9 @@ async fn recommend(recommender: &Recommender, library: &Library, hide_explicit: 
 }
 
 async fn export_user_data(library: &Library, out: &mpsc::Sender<Reply>, wake: &Wake) {
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .set_title("Export Mochy backup")
-        .set_file_name("mochy-backup.json")
-        .add_filter("JSON", &["json"])
-        .save_file()
-        .await
-    else {
-        return;
-    };
+    let Some(file) = crate::system::save_file("Export Mochy backup", "mochy-backup.json", "JSON", &["json"]).await else { return };
     let msg = match library.export_json().await {
-        Ok(json) => match std::fs::write(file.path(), json) {
+        Ok(json) => match std::fs::write(&file, json) {
             Ok(()) => "Exported your library and settings.".into(),
             Err(_) => "Couldn't write the backup file.".into(),
         },
@@ -1492,15 +1478,8 @@ async fn export_user_data(library: &Library, out: &mpsc::Sender<Reply>, wake: &W
 }
 
 async fn import_user_data(library: &Library, out: &mpsc::Sender<Reply>, lib_out: &mpsc::Sender<LibraryReply>, wake: &Wake) {
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .set_title("Import Mochy backup")
-        .add_filter("JSON", &["json"])
-        .pick_file()
-        .await
-    else {
-        return;
-    };
-    let msg = match std::fs::read_to_string(file.path()) {
+    let Some(file) = crate::system::pick_file("Import Mochy backup", "JSON", &["json"]).await else { return };
+    let msg = match std::fs::read_to_string(&file) {
         Ok(raw) => match library.import_json(&raw).await {
             Ok(snap) => {
                 let _ = lib_out.send(LibraryReply::Snapshot(snap));

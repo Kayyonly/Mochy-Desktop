@@ -842,10 +842,7 @@ fn draw_profile(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
         let wake = shell.wake.clone();
         shell.onboarding.avatar_rx = Some(rx);
         std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .set_title("Choose profile picture")
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                .pick_file();
+            let picked = crate::system::pick_file_now("Choose profile picture", "Images", &["png", "jpg", "jpeg", "webp"]);
             let _ = tx.send(picked);
             wake();
         });

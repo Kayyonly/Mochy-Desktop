@@ -332,7 +332,7 @@ impl Ui {
             append(&typed);
         }
         if self.input.paste {
-            if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            if let Some(text) = crate::system::paste_text() {
                 append(&text);
             }
         }
