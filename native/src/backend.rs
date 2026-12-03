@@ -12,7 +12,7 @@ use mochy_core::local::LocalMusic;
 use mochy_core::lyrics::models::{Lyrics, LyricsProvider, LyricsQuery};
 use mochy_core::lyrics::service::LyricsService;
 use mochy_core::youtube::innertube::InnerTube;
-use mochy_core::youtube::models::{ArtistPage, FeedSection, HomePage, MoodSection, NextResult, SongItem, StreamInfo, WatchEndpoint, YTItem};
+use mochy_core::youtube::models::{ArtistPage, FeedSection, HomePage, MoodSection, NextResult, SearchSuggestions, SongItem, StreamInfo, WatchEndpoint, YTItem};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
@@ -96,6 +96,8 @@ pub enum Reply {
     Integration(IntegrationNews),
     Update(UpdateNews),
     Search { query: String, filter: Option<String>, result: Result<SearchOutcome, String> },
+    SearchMore { query: String, filter: String, result: Result<(Vec<YTItem>, Option<String>), String> },
+    SearchSuggestions { query: String, suggestions: SearchSuggestions },
     Moods(Result<Vec<MoodSection>, String>),
     Category { browse_id: String, result: Result<Vec<YTItem>, String> },
     Artist { id: String, result: Result<ArtistData, String> },
@@ -120,12 +122,15 @@ pub enum ProfileEdit {
     Check { id: String, code: String },
 }
 
-// what a search found, the top answer and youtube's sections for all, or one flat list for a filter
+// what a search found, the top answer and sections for all, or one flat list with continuation for a filter
 #[derive(Clone, Default)]
 pub struct SearchOutcome {
     pub top: Option<YTItem>,
     pub sections: Vec<FeedSection>,
     pub items: Vec<YTItem>,
+    pub corrected_query: Option<String>,
+    pub did_you_mean: Option<String>,
+    pub continuation: Option<String>,
 }
 
 // an artist's page from youtube, with apple music's banner, bio and moving picture when it has them
@@ -233,7 +238,9 @@ enum Request {
     LastfmConnect { key: String, secret: String },
     ListenbrainzCheck(String),
     CheckUpdate { previews: bool, manual: bool },
-    Search { query: String, filter: Option<String> },
+    Search { query: String, filter: Option<String>, hide_explicit: bool },
+    SearchMore { query: String, filter: String, token: String, hide_explicit: bool },
+    SearchSuggestions { query: String, hide_explicit: bool },
     Moods,
     Category { browse_id: String, params: Option<String> },
     Artist(String),
@@ -692,13 +699,50 @@ impl Backend {
                                     Err(site) => Some(Reply::Integration(IntegrationNews::ScrobbleFailed(site))),
                                 },
                                 Request::LastfmConnect { key, secret } => Some(Reply::Integration(lastfm_sign_in(&innertube.http, &key, &secret).await)),
-                                Request::Search { query, filter } => {
+                                Request::Search { query, filter, hide_explicit } => {
                                     let result = match filter.as_deref() {
-                                        None => innertube.search_summary(&query).await.map(|s| SearchOutcome { top: s.top, sections: s.sections, items: Vec::new() }),
-                                        Some(f) => innertube.search(&query, f).await.map(|r| SearchOutcome { items: r.items, ..SearchOutcome::default() }),
+                                        None => innertube.search_summary(&query).await.map(|s| {
+                                            let top = s.top.filter(|item| !hide_explicit || !is_explicit_item(item));
+                                            let sections = s
+                                                .sections
+                                                .into_iter()
+                                                .filter_map(|mut sec| {
+                                                    sec.items = strip_explicit(sec.items, hide_explicit);
+                                                    (!sec.items.is_empty()).then_some(sec)
+                                                })
+                                                .collect();
+                                            SearchOutcome {
+                                                top,
+                                                sections,
+                                                items: Vec::new(),
+                                                corrected_query: s.corrected_query,
+                                                did_you_mean: s.did_you_mean,
+                                                continuation: None,
+                                            }
+                                        }),
+                                        Some(f) => innertube.search(&query, f).await.map(|r| SearchOutcome {
+                                            items: strip_explicit(r.items, hide_explicit),
+                                            continuation: r.continuation,
+                                            ..SearchOutcome::default()
+                                        }),
                                     };
                                     Some(Reply::Search { query, filter, result: result.map_err(|_| "Couldn't search right now. Check your connection and try again.".to_string()) })
                                 }
+                                Request::SearchMore { query, filter, token, hide_explicit } => {
+                                    let result = innertube
+                                        .search_continuation(&token)
+                                        .await
+                                        .map(|r| (strip_explicit(r.items, hide_explicit), r.continuation))
+                                        .map_err(|_| "Couldn't load more results right now.".to_string());
+                                    Some(Reply::SearchMore { query, filter, result })
+                                }
+                                Request::SearchSuggestions { query, hide_explicit } => match innertube.search_suggestions(&query).await {
+                                    Ok(mut suggestions) => {
+                                        suggestions.items = strip_explicit(suggestions.items, hide_explicit);
+                                        Some(Reply::SearchSuggestions { query, suggestions })
+                                    }
+                                    Err(_) => None,
+                                },
                                 Request::Moods => Some(Reply::Moods(innertube.moods_and_genres().await.map_err(|_| "Couldn't load the categories.".to_string()))),
                                 Request::Category { browse_id, params } => {
                                     let result = innertube.browse_section(&browse_id, params.as_deref()).await.map_err(|_| "Couldn't open this category. Try again.".to_string());
@@ -983,9 +1027,22 @@ impl Backend {
         let _ = self.requests.send(Request::LastfmConnect { key, secret });
     }
 
-    // none searches everything at once, a filter (songs, videos, albums, artists, playlists) asks for one kind
-    pub fn search(&self, query: &str, filter: Option<&str>) {
-        let _ = self.requests.send(Request::Search { query: query.to_string(), filter: filter.map(str::to_string) });
+    // none searches everything at once, a filter asks for one kind
+    pub fn search(&self, query: &str, filter: Option<&str>, hide_explicit: bool) {
+        let _ = self.requests.send(Request::Search { query: query.to_string(), filter: filter.map(str::to_string), hide_explicit });
+    }
+
+    pub fn search_more(&self, query: &str, filter: &str, token: &str, hide_explicit: bool) {
+        let _ = self.requests.send(Request::SearchMore {
+            query: query.to_string(),
+            filter: filter.to_string(),
+            token: token.to_string(),
+            hide_explicit,
+        });
+    }
+
+    pub fn search_suggestions(&self, query: &str, hide_explicit: bool) {
+        let _ = self.requests.send(Request::SearchSuggestions { query: query.to_string(), hide_explicit });
     }
 
     pub fn moods(&self) {
@@ -1461,6 +1518,21 @@ fn trim_letterbox(image: image::DynamicImage) -> image::DynamicImage {
         return image;
     }
     image.crop_imm(0, top, w, h - top - bottom)
+}
+
+fn is_explicit_item(item: &YTItem) -> bool {
+    match item {
+        YTItem::Song(s) => s.explicit,
+        YTItem::Album(a) => a.explicit,
+        _ => false,
+    }
+}
+
+fn strip_explicit(items: Vec<YTItem>, hide: bool) -> Vec<YTItem> {
+    if !hide {
+        return items;
+    }
+    items.into_iter().filter(|i| !is_explicit_item(i)).collect()
 }
 
 #[cfg(test)]

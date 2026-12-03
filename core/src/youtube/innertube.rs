@@ -3,6 +3,7 @@ use crate::youtube::json::Json;
 use crate::youtube::models::*;
 use crate::youtube::proxy;
 use crate::youtube::renderers;
+use crate::youtube::search::{self, Candidate, ParsedYouTubeUrl};
 use base64::Engine;
 use regex::Regex;
 use reqwest::Client;
@@ -221,6 +222,11 @@ impl InnerTube {
     }
 
     pub async fn search_suggestions(&self, input: &str) -> Result<SearchSuggestions, String> {
+        self.ensure_visitor_data().await;
+        if let Some(parsed) = search::parse_youtube_url(input) {
+            let items = self.resolve_url(&parsed).await.into_iter().collect();
+            return Ok(SearchSuggestions { queries: Vec::new(), items });
+        }
         let response = self
             .post(
                 "music/get_search_suggestions",
@@ -235,28 +241,85 @@ impl InnerTube {
             .into_iter()
             .map(|g| g.get("searchSuggestionsSectionRenderer").get("contents"))
             .collect();
-        let queries = groups
+        let mut seen_q: HashSet<String> = HashSet::new();
+        let queries: Vec<String> = groups
             .iter()
             .flat_map(|g| g.children("searchSuggestionRenderer"))
             .filter_map(|r| r.get("suggestion").text())
+            .filter(|q| !q.trim().is_empty() && seen_q.insert(q.to_lowercase()))
             .collect();
-        let items = groups
+        let raw_items: Vec<YTItem> = groups
             .iter()
             .flat_map(|g| g.children("musicResponsiveListItemRenderer"))
             .filter_map(|r| renderers::list_item(&r, None))
             .collect();
-        Ok(SearchSuggestions { queries, items })
+        Ok(SearchSuggestions { queries, items: search::dedup_items(raw_items) })
+    }
+
+    // fetches one song or video by id from the youtube music queue panel
+    async fn video_item(&self, id: &str) -> Option<SongItem> {
+        let response = self
+            .post("next", &YouTubeClient::WEB_REMIX, json!({ "videoId": id }), &[])
+            .await
+            .ok()?;
+        let contents = response
+            .get("contents")
+            .get("singleColumnMusicWatchNextResultsRenderer")
+            .get("tabbedRenderer")
+            .get("watchNextTabbedResultsRenderer")
+            .get("tabs")
+            .at(0)
+            .get("tabRenderer")
+            .get("content")
+            .get("musicQueueRenderer")
+            .get("content")
+            .get("playlistPanelRenderer")
+            .get("contents");
+        let mut first = None;
+        for content in contents.array() {
+            let renderer = if content.get("playlistPanelVideoRenderer").exists() {
+                content.get("playlistPanelVideoRenderer")
+            } else {
+                content
+                    .get("playlistPanelVideoWrapperRenderer")
+                    .get("primaryRenderer")
+                    .get("playlistPanelVideoRenderer")
+            };
+            if let Some(song) = renderers::queue_item(&renderer) {
+                if song.id == id {
+                    return Some(song);
+                }
+                if first.is_none() {
+                    first = Some(song);
+                }
+            }
+        }
+        first
+    }
+
+    // turns a pasted youtube or youtube music url directly into the matching song, album, artist or playlist
+    pub async fn resolve_url(&self, parsed: &ParsedYouTubeUrl) -> Option<YTItem> {
+        match parsed {
+            ParsedYouTubeUrl::Video(id) => self.video_item(id).await.map(YTItem::Song),
+            ParsedYouTubeUrl::Artist(id) => self.artist(id).await.ok().map(|p| YTItem::Artist(p.artist)),
+            ParsedYouTubeUrl::Album(id) => self.album(id).await.ok().map(|p| YTItem::Album(p.album)),
+            ParsedYouTubeUrl::Playlist(id) => self.playlist(id).await.ok().map(|p| YTItem::Playlist(p.playlist)),
+        }
     }
 
     pub async fn search_summary(&self, query: &str) -> Result<SearchSummary, String> {
-        let response = self
-            .post(
-                "search",
-                &YouTubeClient::WEB_REMIX,
-                json!({ "query": query }),
-                &[],
-            )
-            .await?;
+        self.ensure_visitor_data().await;
+        if let Some(parsed) = search::parse_youtube_url(query) {
+            let top = self.resolve_url(&parsed).await;
+            return Ok(SearchSummary { top, sections: Vec::new(), corrected_query: None, did_you_mean: None });
+        }
+
+        // fetch the summary and official studio songs together so songs carry full albums, durations and play counts
+        let (summary_res, songs_res) = tokio::join!(
+            self.post("search", &YouTubeClient::WEB_REMIX, json!({ "query": query }), &[]),
+            self.search_filtered_candidates(query, "EgWKAQIIAWoKEAkQBRAKEAMQBA=="),
+        );
+        let response = summary_res?;
         let contents = response
             .get("contents")
             .get("tabbedSearchResultsRenderer")
@@ -267,151 +330,135 @@ impl InnerTube {
             .get("sectionListRenderer")
             .get("contents");
 
-        let mut summary = SearchSummary {
-            top: None,
-            sections: Vec::new(),
-        };
-        let mut loose: Vec<YTItem> = Vec::new();
+        let mut corrected_query: Option<String> = None;
+        let mut did_you_mean: Option<String> = None;
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut order = 0usize;
 
         for content in contents.array() {
             let card = content.get("musicCardShelfRenderer");
             if card.exists() {
-                summary.top = Self::top_result(&card);
-                for item in card
-                    .get("contents")
-                    .children("musicResponsiveListItemRenderer")
-                {
-                    if let Some(parsed) = renderers::list_item(&item, None) {
-                        loose.push(parsed);
+                let mut card_artist: Option<ArtistRef> = None;
+                if let Some((top_item, pop)) = Self::top_result_with_pop(&card) {
+                    if let YTItem::Artist(ref a) = top_item {
+                        card_artist = Some(ArtistRef { name: a.title.clone(), id: Some(a.id.clone()) });
+                    }
+                    candidates.push(Candidate { item: top_item, order, from_card: true, popularity: pop });
+                    order += 1;
+                }
+                for item in card.get("contents").children("musicResponsiveListItemRenderer") {
+                    if let Some(parsed) = renderers::list_item_with_artist(&item, None, card_artist.as_ref()) {
+                        let pop = renderers::list_item_popularity(&item);
+                        candidates.push(Candidate { item: parsed, order, from_card: false, popularity: pop });
+                        order += 1;
                     }
                 }
             } else if content.get("itemSectionRenderer").exists() {
-                for item in content
-                    .get("itemSectionRenderer")
-                    .get("contents")
-                    .children("musicResponsiveListItemRenderer")
-                {
-                    if let Some(parsed) = renderers::list_item(&item, None) {
-                        loose.push(parsed);
+                for entry in content.get("itemSectionRenderer").get("contents").array() {
+                    if entry.get("showingResultsForRenderer").exists() {
+                        corrected_query = entry.get("showingResultsForRenderer").get("correctedQuery").text();
+                    } else if entry.get("didYouMeanRenderer").exists() {
+                        did_you_mean = entry.get("didYouMeanRenderer").get("correctedQuery").text();
+                    } else if entry.get("musicResponsiveListItemRenderer").exists() {
+                        let r = entry.get("musicResponsiveListItemRenderer");
+                        if let Some(parsed) = renderers::list_item(&r, None) {
+                            let pop = renderers::list_item_popularity(&r);
+                            candidates.push(Candidate { item: parsed, order, from_card: false, popularity: pop });
+                            order += 1;
+                        }
+                    }
+                }
+            } else if content.get("musicShelfRenderer").exists() {
+                for r in content.get("musicShelfRenderer").get("contents").children("musicResponsiveListItemRenderer") {
+                    if let Some(parsed) = renderers::list_item(&r, None) {
+                        let pop = renderers::list_item_popularity(&r);
+                        candidates.push(Candidate { item: parsed, order, from_card: false, popularity: pop });
+                        order += 1;
                     }
                 }
             } else if let Some(sec) = renderers::section(&content) {
-                summary.sections.push(sec);
+                for item in sec.items {
+                    candidates.push(Candidate { item, order, from_card: false, popularity: 0 });
+                    order += 1;
+                }
             }
         }
 
-        let top_id = summary.top.as_ref().map(|t| t.id());
-        let filtered_loose: Vec<YTItem> = loose
-            .into_iter()
-            .filter(|i| Some(i.id()) != top_id)
-            .collect();
-        summary
-            .sections
-            .extend(Self::grouped_by_kind(&filtered_loose));
+        // merge top filtered official studio songs to enrich album, duration and play counts without losing summary order
+        if let Ok((song_cands, _)) = songs_res {
+            for (i, mut sc) in song_cands.into_iter().take(12).enumerate() {
+                sc.order = order + i;
+                candidates.push(sc);
+            }
+        }
 
-        Ok(summary)
+        let effective_query = corrected_query.as_deref().unwrap_or(query);
+        let deduped = search::dedup_candidates(candidates);
+        let top = search::pick_top_result(&deduped, effective_query);
+        let remaining: Vec<Candidate> = deduped
+            .into_iter()
+            .filter(|c| top.as_ref().is_none_or(|t| c.item.id() != t.id() && !search::is_same_song_edition(&c.item, t)))
+            .collect();
+        let sections = Self::grouped_by_kind_ranked(remaining, effective_query);
+
+        Ok(SearchSummary { top, sections, corrected_query, did_you_mean })
     }
 
-    fn grouped_by_kind(items: &[YTItem]) -> Vec<FeedSection> {
+    fn grouped_by_kind_ranked(items: Vec<Candidate>, query: &str) -> Vec<FeedSection> {
+        let mut songs: Vec<Candidate> = Vec::new();
+        let mut artists: Vec<Candidate> = Vec::new();
+        let mut albums: Vec<Candidate> = Vec::new();
+        let mut videos: Vec<Candidate> = Vec::new();
+        let mut playlists: Vec<Candidate> = Vec::new();
+
+        for c in items {
+            match &c.item {
+                YTItem::Song(s) if !s.is_video() => songs.push(c),
+                YTItem::Song(_) => videos.push(c),
+                YTItem::Artist(_) => artists.push(c),
+                YTItem::Album(_) => albums.push(c),
+                YTItem::Playlist(_) => playlists.push(c),
+            }
+        }
+
+        // rank studio songs by relevance and play count so official tracks sit ahead of covers and remixes
+        search::rank_songs(&mut songs, query);
+        // keep artists with real audiences ahead of tiny homonym channels
+        artists.sort_by(|a, b| {
+            let a_real = a.popularity >= 1_000 || a.order <= 4;
+            let b_real = b.popularity >= 1_000 || b.order <= 4;
+            b_real.cmp(&a_real).then_with(|| b.popularity.cmp(&a.popularity)).then_with(|| a.order.cmp(&b.order))
+        });
+
         let mut sections = Vec::new();
-        let songs: Vec<YTItem> = items
-            .iter()
-            .filter(|i| i.song().map(|s| !s.is_video()).unwrap_or(false))
-            .cloned()
-            .collect();
-        if !songs.is_empty() {
-            sections.push(FeedSection {
-                title: "Songs".to_string(),
-                label: None,
-                thumbnail: None,
-                more_browse_id: None,
-                more_params: None,
-                items: songs,
-            });
-        }
-
-        let videos: Vec<YTItem> = items
-            .iter()
-            .filter(|i| i.song().map(|s| s.is_video()).unwrap_or(false))
-            .cloned()
-            .collect();
-        if !videos.is_empty() {
-            sections.push(FeedSection {
-                title: "Videos".to_string(),
-                label: None,
-                thumbnail: None,
-                more_browse_id: None,
-                more_params: None,
-                items: videos,
-            });
-        }
-
-        let albums: Vec<YTItem> = items
-            .iter()
-            .filter(|i| matches!(i, YTItem::Album(_)))
-            .cloned()
-            .collect();
-        if !albums.is_empty() {
-            sections.push(FeedSection {
-                title: "Albums".to_string(),
-                label: None,
-                thumbnail: None,
-                more_browse_id: None,
-                more_params: None,
-                items: albums,
-            });
-        }
-
-        let artists: Vec<YTItem> = items
-            .iter()
-            .filter(|i| matches!(i, YTItem::Artist(_)))
-            .cloned()
-            .collect();
-        if !artists.is_empty() {
-            sections.push(FeedSection {
-                title: "Artists".to_string(),
-                label: None,
-                thumbnail: None,
-                more_browse_id: None,
-                more_params: None,
-                items: artists,
-            });
-        }
-
-        let playlists: Vec<YTItem> = items
-            .iter()
-            .filter(|i| matches!(i, YTItem::Playlist(_)))
-            .cloned()
-            .collect();
-        if !playlists.is_empty() {
-            sections.push(FeedSection {
-                title: "Playlists".to_string(),
-                label: None,
-                thumbnail: None,
-                more_browse_id: None,
-                more_params: None,
-                items: playlists,
-            });
-        }
-
+        let mut push_sec = |title: &str, list: Vec<Candidate>| {
+            if !list.is_empty() {
+                sections.push(FeedSection {
+                    title: title.to_string(),
+                    label: None,
+                    thumbnail: None,
+                    more_browse_id: None,
+                    more_params: None,
+                    items: list.into_iter().map(|c| c.item).collect(),
+                });
+            }
+        };
+        push_sec("Songs", songs);
+        push_sec("Artists", artists);
+        push_sec("Albums", albums);
+        push_sec("Videos", videos);
+        push_sec("Playlists", playlists);
         sections
     }
 
-    pub async fn search(&self, query: &str, filter: &str) -> Result<SearchResult, String> {
-        let params = match filter {
-            "songs" => Some("EgWKAQIIAWoKEAkQBRAKEAMQBA=="),
-            "videos" => Some("EgWKAQIQAWoKEAkQChAFEAMQBA=="),
-            "albums" => Some("EgWKAQIYAWoKEAkQChAFEAMQBA=="),
-            "artists" => Some("EgWKAQIgAWoKEAkQChAFEAMQBA=="),
-            "playlists" => Some("EgeKAQQoAEABagoQAxAEEAoQCRAF"),
-            _ => None,
-        };
-        let mut body = json!({ "query": query });
-        if let Some(p) = params {
-            body["params"] = json!(p);
-        }
+    async fn search_filtered_candidates(&self, query: &str, params: &str) -> Result<(Vec<Candidate>, Option<String>), String> {
         let response = self
-            .post("search", &YouTubeClient::WEB_REMIX, body, &[])
+            .post(
+                "search",
+                &YouTubeClient::WEB_REMIX,
+                json!({ "query": query, "params": params }),
+                &[],
+            )
             .await?;
         let shelf = response
             .get("contents")
@@ -423,15 +470,60 @@ impl InnerTube {
             .get("sectionListRenderer")
             .get("contents")
             .first_child("musicShelfRenderer");
-        let items = shelf
-            .get("contents")
-            .children("musicResponsiveListItemRenderer")
-            .into_iter()
-            .filter_map(|r| renderers::list_item(&r, None))
-            .collect();
+        let mut out = Vec::new();
+        for (order, r) in shelf.get("contents").children("musicResponsiveListItemRenderer").into_iter().enumerate() {
+            if let Some(item) = renderers::list_item(&r, None) {
+                let popularity = renderers::list_item_popularity(&r);
+                out.push(Candidate { item, order, from_card: false, popularity });
+            }
+        }
+        Ok((out, shelf.continuation()))
+    }
+
+    pub async fn search(&self, query: &str, filter: &str) -> Result<SearchResult, String> {
+        self.ensure_visitor_data().await;
+        if let Some(parsed) = search::parse_youtube_url(query) {
+            let items = self.resolve_url(&parsed).await.into_iter().collect();
+            return Ok(SearchResult { items, continuation: None });
+        }
+        if filter == "playlists" {
+            // combine youtube music featured playlists and community playlists under one playlists filter
+            let (feat, comm) = tokio::join!(
+                self.search_filtered_candidates(query, "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ="),
+                self.search_filtered_candidates(query, "EgeKAQQoAEABagoQAxAEEAoQCRAF"),
+            );
+            let mut combined = Vec::new();
+            let mut continuation = None;
+            if let Ok((items, _)) = feat {
+                combined.extend(items.into_iter().take(6).map(|c| c.item));
+            }
+            if let Ok((items, cont)) = comm {
+                combined.extend(items.into_iter().map(|c| c.item));
+                continuation = cont;
+            }
+            return Ok(SearchResult { items: search::dedup_items(combined), continuation });
+        }
+        let params = match filter {
+            "songs" => Some("EgWKAQIIAWoKEAkQBRAKEAMQBA=="),
+            "videos" => Some("EgWKAQIQAWoKEAkQChAFEAMQBA=="),
+            "albums" => Some("EgWKAQIYAWoKEAkQChAFEAMQBA=="),
+            "artists" => Some("EgWKAQIgAWoKEAkQChAFEAMQBA=="),
+            _ => None,
+        };
+        let Some(p) = params else {
+            let sum = self.search_summary(query).await?;
+            let mut items: Vec<YTItem> = sum.top.into_iter().collect();
+            items.extend(sum.sections.into_iter().flat_map(|s| s.items));
+            return Ok(SearchResult { items: search::dedup_items(items), continuation: None });
+        };
+        let (mut cands, continuation) = self.search_filtered_candidates(query, p).await?;
+        cands = search::dedup_candidates(cands);
+        if filter == "songs" {
+            search::rank_songs(&mut cands, query);
+        }
         Ok(SearchResult {
-            items,
-            continuation: shelf.continuation(),
+            items: cands.into_iter().map(|c| c.item).collect(),
+            continuation,
         })
     }
 
@@ -1429,16 +1521,19 @@ impl InnerTube {
         }
     }
 
-    fn top_result(card: &Json) -> Option<YTItem> {
-        let endpoint = card
+    fn top_result_with_pop(card: &Json) -> Option<(YTItem, u64)> {
+        let title_ep = card
             .get("title")
             .runs()
             .first()
             .map(|r| r.endpoint.clone())
-            .unwrap_or_else(Json::null);
+            .filter(|e| e.exists());
+        let endpoint = title_ep.unwrap_or_else(|| card.get("onTap"));
         let title = card.get("title").text().unwrap_or_default();
         let subtitle = card.get("subtitle").runs();
         let thumbnail = card.get("thumbnail").thumbnail_url();
+        let explicit = card.get("subtitleBadges").has_explicit_badge();
+        let pop = subtitle.iter().filter_map(|r| search::parse_popularity(&r.text)).max().unwrap_or(0);
 
         if let Some(video_id) = endpoint.get("watchEndpoint").get("videoId").string() {
             let mut artists: Vec<ArtistRef> = subtitle
@@ -1455,10 +1550,17 @@ impl InnerTube {
                 })
                 .collect();
             if artists.is_empty() {
-                artists = renderers::split_by_separator(&subtitle)
-                    .get(1)
-                    .map(|p| renderers::as_artists(&renderers::names_only(p)))
-                    .unwrap_or_default();
+                for part in renderers::split_by_separator(&subtitle) {
+                    let clean: Vec<ArtistRef> = renderers::names_only(&part)
+                        .into_iter()
+                        .filter(|r| !search::is_meta_token(&r.text))
+                        .map(|r| ArtistRef { name: r.text.clone(), id: r.browse_id() })
+                        .collect();
+                    if !clean.is_empty() {
+                        artists = clean;
+                        break;
+                    }
+                }
             }
             let album = subtitle
                 .iter()
@@ -1474,16 +1576,14 @@ impl InnerTube {
                         id,
                     })
                 });
-            return Some(YTItem::Song(SongItem {
+            let item = YTItem::Song(SongItem {
                 id: video_id,
                 title,
                 artists,
                 album,
-                duration: subtitle
-                    .last()
-                    .and_then(|r| renderers::parsed_duration(&r.text)),
+                duration: subtitle.iter().rev().find_map(|r| renderers::parsed_duration(r.text.trim())),
                 thumbnail: thumbnail.unwrap_or_default(),
-                explicit: false,
+                explicit,
                 music_video_type: endpoint
                     .get("watchEndpoint")
                     .get("watchEndpointMusicSupportedConfigs")
@@ -1491,47 +1591,80 @@ impl InnerTube {
                     .get("musicVideoType")
                     .string(),
                 source: None,
-            }));
+            });
+            return Some((item, pop));
         }
 
         let browse_id = endpoint.get("browseEndpoint").get("browseId").string()?;
-        match endpoint.page_type().as_deref() {
-            Some("MUSIC_PAGE_TYPE_ARTIST") => Some(YTItem::Artist(ArtistItem {
-                id: browse_id,
-                title,
-                thumbnail,
-                subtitle: card.get("subtitle").text(),
-            })),
-            Some("MUSIC_PAGE_TYPE_ALBUM") | Some("MUSIC_PAGE_TYPE_AUDIOBOOK") => {
-                Some(YTItem::Album(AlbumItem {
-                    browse_id,
-                    playlist_id: None,
+        let pt = endpoint.page_type().unwrap_or_default();
+        if renderers::is_artist_page(&pt) {
+            return Some((
+                YTItem::Artist(ArtistItem {
+                    id: browse_id,
                     title,
-                    artists: subtitle
-                        .iter()
-                        .filter(|r| r.browse_id().is_some())
-                        .map(|r| ArtistRef {
-                            name: r.text.clone(),
-                            id: r.browse_id(),
-                        })
-                        .collect(),
-                    year: None,
-                    thumbnail: thumbnail.unwrap_or_default(),
-                    explicit: false,
-                }))
-            }
-            Some("MUSIC_PAGE_TYPE_PLAYLIST") => Some(YTItem::Playlist(PlaylistItem {
-                id: browse_id
-                    .strip_prefix("VL")
-                    .unwrap_or(&browse_id)
-                    .to_string(),
-                title,
-                author: subtitle.last().map(|r| r.text.clone()),
-                song_count_text: None,
-                thumbnail,
-            })),
-            _ => None,
+                    thumbnail,
+                    subtitle: card.get("subtitle").text(),
+                }),
+                pop,
+            ));
         }
+        if renderers::is_album_page(&pt) {
+            let playlist_id = card
+                .get("buttons")
+                .array()
+                .into_iter()
+                .find_map(|b| {
+                    let cmd = b.get("buttonRenderer").get("command");
+                    cmd.get("watchPlaylistEndpoint")
+                        .get("playlistId")
+                        .string()
+                        .or_else(|| cmd.get("watchEndpoint").get("playlistId").string())
+                });
+            let mut artists: Vec<ArtistRef> = subtitle
+                .iter()
+                .filter(|r| r.browse_id().is_some())
+                .map(|r| ArtistRef { name: r.text.clone(), id: r.browse_id() })
+                .collect();
+            if artists.is_empty() {
+                for part in renderers::split_by_separator(&subtitle) {
+                    let clean: Vec<ArtistRef> = renderers::names_only(&part)
+                        .into_iter()
+                        .filter(|r| !search::is_meta_token(&r.text))
+                        .map(|r| ArtistRef { name: r.text.clone(), id: r.browse_id() })
+                        .collect();
+                    if !clean.is_empty() {
+                        artists = clean;
+                        break;
+                    }
+                }
+            }
+            let year = subtitle.iter().rev().find_map(|r| r.text.trim().parse::<i64>().ok().filter(|&y| (1900..=2100).contains(&y)));
+            return Some((
+                YTItem::Album(AlbumItem {
+                    browse_id,
+                    playlist_id,
+                    title,
+                    artists,
+                    year,
+                    thumbnail: thumbnail.unwrap_or_default(),
+                    explicit,
+                }),
+                pop,
+            ));
+        }
+        if pt == "MUSIC_PAGE_TYPE_PLAYLIST" {
+            return Some((
+                YTItem::Playlist(PlaylistItem {
+                    id: browse_id.strip_prefix("VL").unwrap_or(&browse_id).to_string(),
+                    title,
+                    author: subtitle.last().map(|r| r.text.clone()),
+                    song_count_text: None,
+                    thumbnail,
+                }),
+                pop,
+            ));
+        }
+        None
     }
 
     fn watch_endpoint(navigation: &Json) -> Option<WatchEndpoint> {

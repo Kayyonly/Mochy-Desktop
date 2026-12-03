@@ -2,6 +2,7 @@ use crate::youtube::json::Json;
 use crate::youtube::models::{
     AlbumItem, AlbumRef, ArtistItem, ArtistRef, FeedSection, PlaylistItem, SongItem, YTItem,
 };
+use crate::youtube::search::{is_meta_token, parse_popularity};
 
 #[derive(Clone, Debug)]
 pub struct Run {
@@ -328,7 +329,29 @@ pub fn two_row_item(renderer: &Json) -> Option<YTItem> {
     None
 }
 
+// extracts the largest play, view or audience count mentioned in list item columns
+pub fn list_item_popularity(renderer: &Json) -> u64 {
+    let mut best = 0u64;
+    for col in renderer.get("flexColumns").array() {
+        let runs = col.get("musicResponsiveListItemFlexColumnRenderer").get("text").runs();
+        for run in runs {
+            if let Some(n) = parse_popularity(&run.text) {
+                best = best.max(n);
+            }
+        }
+    }
+    best
+}
+
 pub fn list_item(renderer: &Json, album: Option<&AlbumItem>) -> Option<YTItem> {
+    list_item_with_artist(renderer, album, None)
+}
+
+pub fn list_item_with_artist(
+    renderer: &Json,
+    album: Option<&AlbumItem>,
+    fallback_artist: Option<&ArtistRef>,
+) -> Option<YTItem> {
     let columns: Vec<Json> = renderer
         .get("flexColumns")
         .array()
@@ -422,38 +445,45 @@ pub fn list_item(renderer: &Json, album: Option<&AlbumItem>) -> Option<YTItem> {
         })
         .collect();
     if artists.is_empty() {
-        let first_part = split_by_separator(&second_line)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        artists = names_only(&first_part)
-            .into_iter()
-            .filter(|r| !matches!(r.text.as_str(), "Song" | "Video" | "Episode"))
-            .map(|r| ArtistRef {
-                name: r.text.clone(),
-                id: r.browse_id(),
-            })
-            .collect();
+        // skip leading type badges, durations and view counts so unlinked artists after song or video still parse
+        for part in split_by_separator(&second_line) {
+            let clean: Vec<ArtistRef> = names_only(&part)
+                .into_iter()
+                .filter(|r| !is_meta_token(&r.text))
+                .map(|r| ArtistRef {
+                    name: r.text.clone(),
+                    id: r.browse_id(),
+                })
+                .collect();
+            if !clean.is_empty() {
+                artists = clean;
+                break;
+            }
+        }
     }
     if artists.is_empty() {
-        if let Some(alb) = album {
+        if let Some(artist) = fallback_artist {
+            artists = vec![artist.clone()];
+        } else if let Some(alb) = album {
             artists = alb.artists.clone();
         }
     }
     let album_run = all_runs
         .iter()
         .find(|r| is_album_page(&r.page_type().unwrap_or_default()));
-    let duration_text = renderer
+    let duration = renderer
         .get("fixedColumns")
         .first()
         .get("musicResponsiveListItemFixedColumnRenderer")
         .get("text")
         .text()
+        .as_deref()
+        .and_then(parsed_duration)
         .or_else(|| {
-            split_by_separator(&second_line)
-                .last()
-                .and_then(|p| p.first())
-                .map(|r| r.text.clone())
+            all_runs
+                .iter()
+                .rev()
+                .find_map(|r| parsed_duration(r.text.trim()))
         });
     let video_type = renderer
         .get("overlay")
@@ -483,7 +513,7 @@ pub fn list_item(renderer: &Json, album: Option<&AlbumItem>) -> Option<YTItem> {
         title: title_run.text,
         artists,
         album: resolved_album,
-        duration: duration_text.as_deref().and_then(parsed_duration),
+        duration,
         thumbnail: thumbnail
             .or_else(|| album.map(|a| a.thumbnail.clone()))
             .unwrap_or_default(),

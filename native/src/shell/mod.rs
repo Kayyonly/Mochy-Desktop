@@ -560,6 +560,8 @@ impl Shell {
                 self.modules.list = list;
             }
             Reply::Search { query, filter, result } => self.search.accept(query, filter, result),
+            Reply::SearchMore { query, filter, result } => self.search.accept_more(query, filter, result),
+            Reply::SearchSuggestions { query, suggestions } => self.search.accept_suggestions(query, suggestions),
             Reply::Moods(result) => self.search.moods = Some(result),
             Reply::Category { browse_id, result } => self.search.accept_category(browse_id, result),
             Reply::Artist { id, result } => {
@@ -806,7 +808,7 @@ impl Shell {
         self.tab = Tab::Search;
         self.search.query = query.to_string();
         self.search.loading = true;
-        self.backend.search(query, None);
+        self.backend.search(query, None, self.settings.hide_explicit);
     }
 
     // snapshots only, plays the first song the search found
@@ -1262,7 +1264,7 @@ impl Shell {
     // a search made it to a result, so the words are worth keeping in the history
     fn remember_search(&mut self) {
         let q = self.search.query.trim().to_string();
-        if q.is_empty() {
+        if q.is_empty() || mochy_core::youtube::search::parse_youtube_url(&q).is_some() {
             return;
         }
         self.settings.recent_searches.retain(|s| !s.eq_ignore_ascii_case(&q));
@@ -1316,26 +1318,35 @@ impl Shell {
                     ui.focus(id(crate::pages::search::FIELD));
                 }
                 let history = self.settings.recent_searches.clone();
-                let (action, picks) = {
+                let hide_explicit = self.settings.hide_explicit;
+                let (actions, picks) = {
                     let mut covers = Covers::new(&mut self.images, &self.backend, scale);
                     let frame = Frame { content_x, gutter: m.gutter, width: main.w };
-                    let (view, action) = self.search.view(ui, &mut covers, &frame, &history, m.corner_top + 40.0);
+                    let (view, actions) = self.search.view(ui, &mut covers, &frame, &history, self.library.snapshot(), hide_explicit, m.corner_top + 40.0);
                     ui.render(scene, text, view, main);
-                    (action, covers.take())
+                    (actions, covers.take())
                 };
-                match action {
-                    SearchAction::None => {}
-                    SearchAction::Search(q, filter) => self.backend.search(&q, filter),
-                    SearchAction::Moods => self.backend.moods(),
-                    SearchAction::OpenCategory { browse_id, params, title, color } => {
-                        self.backend.category(&browse_id, params.as_deref());
-                        self.search.category = Some(crate::pages::search::Category { title, color, browse_id, items: None });
-                    }
-                    SearchAction::CloseCategory => self.search.category = None,
-                    SearchAction::Forget(i) => {
-                        if i < self.settings.recent_searches.len() {
-                            self.settings.recent_searches.remove(i);
-                            self.backend.update_settings(self.settings.clone());
+                for action in actions {
+                    match action {
+                        SearchAction::Search { query, filter, submit } => {
+                            if submit {
+                                self.remember_search();
+                            }
+                            self.backend.search(&query, filter, hide_explicit);
+                        }
+                        SearchAction::LoadMore { query, filter, token } => self.backend.search_more(&query, filter, &token, hide_explicit),
+                        SearchAction::Suggest(q) => self.backend.search_suggestions(&q, hide_explicit),
+                        SearchAction::Moods => self.backend.moods(),
+                        SearchAction::OpenCategory { browse_id, params, title, color } => {
+                            self.backend.category(&browse_id, params.as_deref());
+                            self.search.category = Some(crate::pages::search::Category { title, color, browse_id, items: None });
+                        }
+                        SearchAction::CloseCategory => self.search.category = None,
+                        SearchAction::Forget(i) => {
+                            if i < self.settings.recent_searches.len() {
+                                self.settings.recent_searches.remove(i);
+                                self.backend.update_settings(self.settings.clone());
+                            }
                         }
                     }
                 }

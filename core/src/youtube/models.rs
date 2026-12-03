@@ -224,6 +224,10 @@ pub struct HomePage {
 pub struct SearchSummary {
     pub top: Option<YTItem>,
     pub sections: Vec<FeedSection>,
+    #[serde(default)]
+    pub corrected_query: Option<String>,
+    #[serde(default)]
+    pub did_you_mean: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
