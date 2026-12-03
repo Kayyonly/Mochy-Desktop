@@ -22,6 +22,7 @@ mod settings_modules;
 mod settings_prefs;
 mod playlist_form;
 mod sheet;
+mod sleep_timer;
 mod song_details;
 mod rail;
 mod toast;
@@ -120,6 +121,8 @@ pub struct Shell {
     pub sheet: sheet::SheetState,
     // cached song about data for the shared song details menu pages
     pub song_about: song_details::SongAboutCache,
+    // countdown state for the sleep timer inside the shared menu
+    pub sleep_timer: sleep_timer::SleepTimer,
     // container and provider metadata for the playing audio stream and the prefetched next one
     pub stream_meta: Option<crate::backend::StreamMeta>,
     pub queued_stream_meta: Option<crate::backend::StreamMeta>,
@@ -281,6 +284,7 @@ impl Shell {
             queue_open: false,
             sheet: sheet::SheetState::default(),
             song_about: song_details::SongAboutCache::default(),
+            sleep_timer: sleep_timer::SleepTimer::default(),
             stream_meta: None,
             queued_stream_meta: None,
             playlist_form: playlist_form::PlaylistForm::default(),
@@ -753,6 +757,9 @@ impl Shell {
             push(Duration::from_millis(500));
         }
         if self.remote_open && self.link_state.as_ref().and_then(|s| s.remote.as_ref()).is_some_and(|r| r.playing) {
+            push(Duration::from_millis(500));
+        }
+        if self.sleep_timer.is_running() {
             push(Duration::from_millis(500));
         }
         if let Some((_, shown)) = &self.toast {

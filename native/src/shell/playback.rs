@@ -363,7 +363,20 @@ impl Shell {
     // the player's news since the last frame, a song that finished, moved on by itself or couldn't play, and it runs while the window is hidden too
     pub(crate) fn tick_playback(&mut self, now: f32) {
         self.player.keep_output_alive();
-        self.player.set_crossfade(if self.repeat { 0.0 } else { crossfade_secs(&self.settings) });
+        if self.sleep_timer.tick() {
+            if self.steered().is_some() {
+                self.backend.link_remote_command("pause", None);
+            } else {
+                self.player.set_paused(true);
+                self.push_player_mirror(true);
+            }
+            self.toast("Sleep timer finished. Playback paused.".into());
+        }
+        // the steered phone plays and scrobbles for itself, and nothing here is playing meanwhile
+        if self.steer.is_some() {
+            return;
+        }
+        self.player.set_crossfade(if self.repeat || self.sleep_timer.is_end_of_song() { 0.0 } else { crossfade_secs(&self.settings) });
         if let Some(message) = self.player.error() {
             if self.reported.as_deref() != Some(message.as_str()) {
                 self.reported = Some(message.clone());
@@ -386,7 +399,11 @@ impl Shell {
             }
         }
         if self.player.take_ended() {
-            if self.repeat {
+            if self.sleep_timer.take_end_of_song() {
+                self.player.set_paused(true);
+                self.push_player_mirror(true);
+                self.toast("Sleep timer paused playback.".into());
+            } else if self.repeat {
                 self.player.seek(0.0);
             } else if self.index + 1 < self.queue.len() {
                 self.next();
@@ -408,13 +425,13 @@ impl Shell {
     fn prefetch_next(&mut self) {
         let next_song = self.queue.get(self.index + 1).cloned();
         let next = next_song.as_ref().map(|s| s.id.clone());
-        if self.play.queued_id.is_some() && (self.repeat || self.play.queued_id != next) {
+        if self.play.queued_id.is_some() && (self.repeat || self.sleep_timer.is_end_of_song() || self.play.queued_id != next) {
             self.player.unqueue();
             self.play.queued_id = None;
             self.queued_stream_meta = None;
         }
         let Some(next) = next else { return };
-        if self.repeat || self.current.is_none() || self.steering_remote_name().is_some() {
+        if self.repeat || self.sleep_timer.is_end_of_song() || self.current.is_none() || self.steering_remote_name().is_some() {
             return;
         }
         if self.play.queued_id.is_some() || self.play.want_next.is_some() || self.play.want_now.is_some() || !self.player.has_song() {

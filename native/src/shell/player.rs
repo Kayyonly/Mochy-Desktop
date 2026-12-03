@@ -379,7 +379,7 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     let close_y = if shell.mac { 24.0 } else { 76.0 };
     ui.render(scene, text_system, close, Rect::new(w - 36.0 - 24.0, close_y, 36.0, 36.0));
     let corner = corner_buttons(shell, ui).opacity(corner_alpha);
-    ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 162.0, 196.0, 138.0));
+    ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 204.0, 196.0, 180.0));
 }
 
 // the moving cover's soft copy flipped across the cover's right edge, laid out like the column (square over a flipped stretch), one ramped quad each and no layer
@@ -532,12 +532,30 @@ fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui) -> El<'a> {
             .scale(press)
             .child(icon(name, 15.0, if on { Color::BLACK } else { Color::WHITE }))
     };
-    col()
+    let sleep_badge = shell.sleep_timer.badge();
+    let sleep_id = id("fp-sleep-badge");
+    let sleep_lit = hover(ui, sleep_id);
+    let mut buttons = col()
         .w_full()
         .h_full()
         .justify_end()
         .align_end()
-        .gap(10.0)
+        .gap(10.0);
+    if let Some(badge) = sleep_badge {
+        buttons = buttons.child(
+            row()
+                .id(sleep_id)
+                .h(30.0)
+                .px(11.0)
+                .gap(6.0)
+                .radius(15.0)
+                .align_center()
+                .bg(Color::WHITE.with_alpha(0.20 + 0.12 * sleep_lit))
+                .child(icon("clock", 13.0, Color::WHITE))
+                .child(text(badge, bold(12.0, Color::WHITE))),
+        );
+    }
+    buttons
         .child(disc(ui, source, "lyrics", shell.lyrics_menu.is_some()))
         .child(disc(ui, more, "more", shell.sheet.is_open()))
         .child(row().gap(10.0).align_center().child(text("Queue", bold(15.0, Color::WHITE.with_alpha(0.7)))).child(disc(ui, queue, "queue", shell.queue_open)))
