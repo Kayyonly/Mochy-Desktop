@@ -47,21 +47,23 @@ const DRAG_STRIP: f32 = 76.0;
 // the desktop start: the checks and headless modes first, then the window
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
+    let gpu_prefs = gfx::GpuPrefs::from_args(&args);
     if args.iter().any(|a| a == "--audio-check") {
-        if let Err(e) = audio_check() {
+        if let Err(e) = audio_check(&gpu_prefs) {
             eprintln!("{e}");
             std::process::exit(1);
         }
         return;
     }
     if args.iter().any(|a| a == "--snapshot" || a == "--bench") {
-        if let Err(e) = headless(&args) {
+        if let Err(e) = headless(&args, &gpu_prefs) {
             eprintln!("{e}");
             std::process::exit(1);
         }
         return;
     }
-    run_window(EventLoop::with_user_event().build());
+    diag::init();
+    run_window(EventLoop::with_user_event().build(), gpu_prefs);
 }
 
 // android hands over its activity, which the event loop has to be built around, and a private folder for the library and caches
@@ -74,19 +76,21 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         std::env::set_var("TMPDIR", dir.join("cache"));
         let _ = std::fs::create_dir_all(dir.join("cache"));
     }
-    run_window(EventLoop::with_user_event().with_android_app(app).build());
+    diag::init();
+    run_window(EventLoop::with_user_event().with_android_app(app).build(), gfx::GpuPrefs::default());
 }
 
-fn run_window(event_loop: Result<EventLoop<()>, winit::error::EventLoopError>) {
+fn run_window(event_loop: Result<EventLoop<()>, winit::error::EventLoopError>, gpu_prefs: gfx::GpuPrefs) {
     let event_loop = match event_loop {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("Couldn't start the window system ({e}).");
+            diag::fatal(&format!("Couldn't start the window system ({e})."));
             std::process::exit(1);
         }
     };
-    let mut app = App { running: None, proxy: Arc::new(Mutex::new(event_loop.create_proxy())) };
+    let mut app = App { running: None, proxy: Arc::new(Mutex::new(event_loop.create_proxy())), gpu_prefs };
     if let Err(e) = event_loop.run_app(&mut app) {
+        diag::log(&format!("The window closed unexpectedly ({e})."));
         eprintln!("The window closed unexpectedly ({e}).");
     }
 }
@@ -95,6 +99,7 @@ struct App {
     running: Option<Running>,
     // how the backend's thread nudges the window when an answer lands
     proxy: Arc<Mutex<EventLoopProxy<()>>>,
+    gpu_prefs: gfx::GpuPrefs,
 }
 
 struct Running {
@@ -152,10 +157,10 @@ impl ApplicationHandler for App {
                 let _ = p.send_event(());
             }
         });
-        match Running::open(event_loop, wake) {
+        match Running::open(event_loop, wake, &self.gpu_prefs) {
             Ok(r) => self.running = Some(r),
             Err(e) => {
-                eprintln!("{e}");
+                diag::fatal(&e);
                 event_loop.exit();
             }
         }
@@ -388,7 +393,7 @@ impl ApplicationHandler for App {
 }
 
 impl Running {
-    fn open(event_loop: &ActiveEventLoop, wake: backend::Wake) -> Result<Self, String> {
+    fn open(event_loop: &ActiveEventLoop, wake: backend::Wake, gpu_prefs: &gfx::GpuPrefs) -> Result<Self, String> {
         let attrs = Window::default_attributes()
             .with_title("Mochy")
             .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
@@ -410,9 +415,7 @@ impl Running {
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("Couldn't open the window ({e})."))?);
         #[cfg(target_os = "macos")]
         style_macos_window(&window);
-        let instance = gfx::Gpu::instance();
-        let surface = instance.create_surface(window.clone()).map_err(|e| format!("Couldn't draw into the window ({e})."))?;
-        let gpu = gfx::Gpu::new(instance, Some(&surface))?;
+        let (gpu, surface) = gfx::Gpu::open_window(window.clone(), gpu_prefs, Arc::new(diag::log))?;
 
         let caps = surface.get_capabilities(&gpu.adapter);
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).or(caps.formats.first().copied()).ok_or("This window can't be drawn into.")?;
@@ -580,6 +583,13 @@ impl Running {
         }
         self.shell.pump(&self.gpu, &mut self.renderer);
         let size = self.window.inner_size();
+        // windows reports zero size while minimized, so skip drawing while keeping music ticking
+        if size.width == 0 || size.height == 0 {
+            if self.shell.needs_background() {
+                self.next_wake = Some(Instant::now() + BACKGROUND_TICK);
+            }
+            return;
+        }
         let scale = self.window.scale_factor() as f32;
         let (lw, lh) = (size.width as f32 / scale, size.height as f32 / scale);
         self.scene.begin(lw, lh, scale);
@@ -733,8 +743,67 @@ fn window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(decoded.into_raw(), w, h).ok()
 }
 
+// writes startup gpu info and panics to mochy.log and shows a dialog on windows if the window cannot open
+mod diag {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+    fn path() -> &'static PathBuf {
+        LOG_PATH.get_or_init(|| {
+            let dir = mochy_core::profiles::base_dir();
+            let _ = fs::create_dir_all(&dir);
+            dir.join("mochy.log")
+        })
+    }
+
+    pub fn init() {
+        let p = path();
+        let header = format!("mochy {} ({}/{})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+        let _ = fs::write(p, header);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            log(&format!("panic: {info}"));
+            prev(info);
+        }));
+    }
+
+    pub fn log(line: &str) {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path()) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    pub fn fatal(msg: &str) {
+        eprintln!("{msg}");
+        log(&format!("fatal: {msg}"));
+        #[cfg(target_os = "windows")]
+        show_windows_error(msg);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn show_windows_error(msg: &str) {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+        }
+        let body = format!("{msg}\n\nLog saved to:\n{}", path().display());
+        let wide = |s: &str| OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let text = wide(&body);
+        let title = wide("Mochy failed to start");
+        unsafe {
+            MessageBoxW(core::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x0000_0010);
+        }
+    }
+}
+
 // --snapshot out.png saves a frame, --bench n times n, and both take --scale --time --size --scroll --sidebar --pane --tab --pick --open --full --full-at --queue and --pointer x,y
-fn headless(args: &[String]) -> Result<(), String> {
+fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
     let number = |name: &str, default: f32| value(name).and_then(|v| v.parse().ok()).unwrap_or(default);
     let pair = |name: &str| value(name).and_then(|s| s.split_once(['x', ','])).and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)));
@@ -745,7 +814,7 @@ fn headless(args: &[String]) -> Result<(), String> {
 
     let profile = args.iter().any(|a| a == "--profile");
     let t0 = Instant::now();
-    let gpu = gfx::Gpu::new(gfx::Gpu::instance(), None)?;
+    let gpu = gfx::Gpu::open_headless(gpu_prefs)?;
     let t_gpu = t0.elapsed();
     let mut text = gfx::TextSystem::new();
     let t_text = t0.elapsed() - t_gpu;
@@ -974,8 +1043,8 @@ fn headless(args: &[String]) -> Result<(), String> {
 }
 
 // plays the first song on the home page with the volume at zero for a few seconds, to check streaming, decoding and the speaker without a sound
-fn audio_check() -> Result<(), String> {
-    let gpu = gfx::Gpu::new(gfx::Gpu::instance(), None)?;
+fn audio_check(gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
+    let gpu = gfx::Gpu::open_headless(gpu_prefs)?;
     let text = gfx::TextSystem::new();
     let mut renderer = gfx::Renderer::new(&gpu, &text);
     let mut shell = shell::Shell::new(&gpu, &mut renderer, Arc::new(|| {}))?;
