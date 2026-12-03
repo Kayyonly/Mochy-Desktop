@@ -389,7 +389,11 @@ impl Ui {
 
     // the trackpad's sideways swipes that no shelf could use add up into a back gesture, once per swipe
     fn track_swipe(&mut self, time: f32, rows: Option<Id>) {
-        let (dx, dy) = (self.input.scroll_x_direct, self.input.scroll_direct);
+        let (dx, dy) = if self.input.swipe_x != 0.0 || self.input.swipe_y != 0.0 {
+            (self.input.swipe_x, self.input.swipe_y)
+        } else {
+            (self.input.scroll_x_direct, self.input.scroll_direct)
+        };
         if time - self.swipe_at > SWIPE_PAUSE {
             self.swipe = 0.0;
             self.swipe_spent = false;
@@ -510,5 +514,27 @@ impl Ui {
         self.anims.trim_background();
         self.engine.trim_background();
         self.icons.trim_background();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoothed_trackpad_swipes_still_trigger_back_and_mouse_wheels_do_not() {
+        let mut ui = Ui::new();
+        // mouse wheel alone sets smoothed wheel without swipe deltas
+        ui.input.scrolled(-120.0, 0.0, false);
+        ui.begin(0.1, 0.016);
+        assert!(!ui.went_back());
+        ui.end();
+
+        // smoothed linux trackpad events keep unscaled swipe deltas for back navigation
+        ui.input.swiped(-120.0, 0.0);
+        ui.input.scrolled(-300.0, 0.0, false);
+        ui.begin(0.2, 0.016);
+        assert!(ui.went_back());
+        ui.end();
     }
 }
