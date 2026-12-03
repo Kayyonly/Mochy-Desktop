@@ -21,8 +21,7 @@
           inherit (pkgs) lib stdenv;
           cargoToml = lib.importTOML ./native/Cargo.toml;
 
-          # lindera-ipadic's build.rs downloads mecab-ipadic at compile time unless
-          # pre-seeded in LINDERA_BUILD_DICTIONARY_CACHE_DIR with FROM_SOURCE=1.
+          # lindera downloads its japanese dictionary while building, which the nix sandbox can't, so it's fetched here and seeded into its cache
           ipadicArchive = pkgs.fetchurl {
             url = "https://lindera.dev/mecab-ipadic-2.7.0-20250920.tar.gz";
             hash = "sha256-p7qfZF/+cJTlauHEqB0QDfj7seKLvheSYi6XKOFi2z0=";

@@ -63,12 +63,12 @@ function truncateText(text, maxChars) {
 const MochyPanelPill = GObject.registerClass(
 class MochyPanelPill extends PanelMenu.Button {
     _init(extPath) {
-        // Right-click opens Quit-only dropdown; left-click on pill buttons runs directly
+        // a right click opens the menu with quit, and a left click on a pill button runs it straight away
         super._init(0.5, 'Mochy', false);
         this.visible = false;
         this.add_style_class_name('mochy-panel-pill');
 
-        // Disable PanelMenu's global click gesture so each child button receives 1-click actions cleanly
+        // the panel button's own click gesture goes, so each button inside answers a single click
         this._clickGesture?.set_enabled(false);
 
         this._extPath = extPath;
@@ -317,11 +317,11 @@ class MochyPanelPill extends PanelMenu.Button {
                         break;
                     }
                 } catch {
-                    // ignore other tray services
+                    // some other app's tray icon, not ours
                 }
             }
         } catch {
-            // ignore D-Bus query errors
+            // d-bus can fail while apps come and go, the next name change probes again
         }
 
         if (this._destroyed)
@@ -398,7 +398,7 @@ class MochyPanelPill extends PanelMenu.Button {
                 this._state.volume = vol;
             this._applyState();
         } catch {
-            // MPRIS may vanish while closing
+            // mpris can vanish while mochy quits
         }
     }
 
@@ -468,7 +468,7 @@ class MochyPanelPill extends PanelMenu.Button {
                 this._applyState();
             }
         } catch {
-            // Tray menu may be transitioning during close
+            // the tray menu can vanish while mochy quits
         }
     }
 
@@ -575,7 +575,7 @@ class MochyPanelPill extends PanelMenu.Button {
                         await this._clickMenuId(refreshed);
                         return true;
                     } catch {
-                        // Caller falls back when MenuBar event fails
+                        // the caller falls back to activating the tray icon
                     }
                 }
             }
