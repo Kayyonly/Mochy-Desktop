@@ -27,6 +27,12 @@ const COLLECTION_H: f32 = 260.0;
 const TRACK_ROW: f32 = 54.0;
 const RANK_W: f32 = 34.0;
 
+// the seed song's or artist's cover beside a recommendation row's title, 30dp on the phone
+const HEADER_COVER: f32 = 30.0;
+
+// the browse id every genre and mood page opens with, told apart by its params
+const GENRE_PAGE: &str = "FEmusic_moods_and_genres_category";
+
 enum Kind<'s> {
     Videos(Vec<&'s SongItem>),
     Tracks(Vec<&'s SongItem>),
@@ -151,7 +157,7 @@ pub fn shelf<'a>(
                 .child_if(right > 0.0, || div().w(right).h(1.0).no_shrink())
         }
     };
-    col().pad(14.0, 0.0, 20.0, 0.0).child(header(ui, section, index, frame)).child(body)
+    col().pad(14.0, 0.0, 20.0, 0.0).child(header(ui, covers, section, index, frame)).child(body)
 }
 
 // a row that scrolls sideways, starting at the page's left edge and running off the window's right
@@ -159,11 +165,22 @@ fn shelf_row<'a>(index: usize, frame: &Frame) -> El<'a> {
     row().align_start().scroll_x(id_at("shelf", index)).pad(2.0, frame.gutter, 6.0, frame.content_x)
 }
 
-// the label and title with a chevron as one pill shaped line that lights up under the pointer when it opens more
-fn header<'a>(ui: &mut Ui, section: &'a FeedSection, index: usize, frame: &Frame) -> El<'a> {
+// the label and title with a chevron as one pill shaped line that lights up under the pointer when it opens more, and the seed's cover beside them when there is one
+fn header<'a>(ui: &mut Ui, covers: &mut Covers<'_>, section: &'a FeedSection, index: usize, frame: &Frame) -> El<'a> {
     let me = id_at("shelf head", index);
     let more = section.more_browse_id.is_some();
     let h = if more { hover(ui, me) } else { 0.0 };
+    // artist channels show round like everywhere else, songs keep a soft square
+    let round = section.more_browse_id.as_deref().is_some_and(|b| b.starts_with("UC"));
+    // artist rows open the artist and genre rows open the genre, other shelves' more pages can't be shown yet
+    if let (true, Some(browse_id)) = (ui.clicked(me), section.more_browse_id.as_ref()) {
+        if round {
+            covers.artist = Some((browse_id.clone(), section.title.clone()));
+        } else if browse_id == GENRE_PAGE {
+            covers.category = Some((browse_id.clone(), section.more_params.clone(), section.title.clone()));
+        }
+    }
+    let seed = section.thumbnail.as_deref().and_then(|url| covers.get(url, HEADER_COVER, HEADER_COVER));
     let mut titles = col().min_w(0.0);
     if let Some(label) = section.label.as_deref().filter(|l| !l.is_empty()) {
         titles = titles.child(text(label, font(12.5, Color::WHITE.with_alpha(0.45)).tracking(-0.02).lines(1)));
@@ -177,6 +194,7 @@ fn header<'a>(ui: &mut Ui, section: &'a FeedSection, index: usize, frame: &Frame
         .margin(0.0, 0.0, 10.0, frame.content_x - 12.0)
         .max_w((frame.width - frame.content_x - frame.gutter + 12.0).max(120.0))
         .bg(Color::WHITE.with_alpha(0.06 * h))
+        .child_opt(seed.map(|p| image(p).size(HEADER_COVER, HEADER_COVER).radius(if round { HEADER_COVER / 2.0 } else { 6.0 })))
         .child(titles);
     if more {
         head = head.id(me).child(icon("chevron", 16.0, Color::WHITE.with_alpha(0.55)).margin(0.0, 0.0, 0.0, -3.0));
@@ -222,8 +240,8 @@ fn cover_card<'a>(ui: &mut Ui, covers: &mut Covers<'_>, item: &'a YTItem, shelf:
     if ui.clicked(me) {
         covers.activate(item);
     }
-    if let (true, YTItem::Song(song)) = (ui.context_clicked(me), item) {
-        covers.menu = Some(song.clone());
+    if ui.context_clicked(me) {
+        covers.menu = Some(item.clone());
     }
     let art = artwork::artwork(covers, card_art(item, library), artwork::shape(item, 12.0), COVER_ART, COVER_ART)
         .shadow(8.0 + 4.0 * h, 22.0 + 6.0 * h, Color::BLACK.with_alpha(0.38 + 0.14 * h))
@@ -271,7 +289,7 @@ fn video_card<'a>(ui: &mut Ui, covers: &mut Covers<'_>, song: &'a SongItem, shel
         covers.picked = Some(song.clone());
     }
     if ui.context_clicked(me) {
-        covers.menu = Some(song.clone());
+        covers.menu = Some(YTItem::Song(song.clone()));
     }
     let still = format!("https://i.ytimg.com/vi/{}/hq720.jpg", song.id);
     let picture = covers.get(&still, VIDEO_W, VIDEO_H);
@@ -321,6 +339,9 @@ fn collection_card<'a>(ui: &mut Ui, covers: &mut Covers<'_>, item: &'a YTItem, s
     let press = bounce(ui, me, 1.02, 0.97);
     if ui.clicked(me) {
         covers.opened = super::opens(item);
+    }
+    if ui.context_clicked(me) {
+        covers.menu = Some(item.clone());
     }
     let picture = item.thumbnail().and_then(|url| covers.get(url, COLLECTION_W, COLLECTION_H));
     let foot = row()
@@ -382,7 +403,7 @@ fn track_row<'a>(ui: &mut Ui, covers: &mut Covers<'_>, song: &'a SongItem, shelf
         covers.picked = Some(song.clone());
     }
     if ui.context_clicked(me) {
-        covers.menu = Some(song.clone());
+        covers.menu = Some(YTItem::Song(song.clone()));
     }
     row()
         .id(me)

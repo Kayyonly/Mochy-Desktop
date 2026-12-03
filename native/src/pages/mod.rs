@@ -26,16 +26,18 @@ pub struct Covers<'c> {
     pub menu: Option<YTItem>,
     // an artist someone clicked, their channel id and name
     pub artist: Option<(String, String)>,
+    // a genre row's header someone clicked, its browse id, params and name
+    pub category: Option<(String, Option<String>, String)>,
 }
 
 impl<'c> Covers<'c> {
     pub fn new(images: &'c mut Images, backend: &'c Backend, scale: f32) -> Self {
-        Self { images, backend, scale, picked: None, opened: None, menu: None, artist: None }
+        Self { images, backend, scale, picked: None, opened: None, menu: None, artist: None, category: None }
     }
 
     // everything someone asked for while the page was built, handed back once it's drawn
     pub fn take(&mut self) -> Picks {
-        Picks { picked: self.picked.take(), opened: self.opened.take(), menu: self.menu.take(), artist: self.artist.take() }
+        Picks { picked: self.picked.take(), opened: self.opened.take(), menu: self.menu.take(), artist: self.artist.take(), category: self.category.take() }
     }
 
     // what an item does when clicked, songs play, albums and playlists open, artists open their page
@@ -71,11 +73,12 @@ pub struct Picks {
     pub opened: Option<Opened>,
     pub menu: Option<YTItem>,
     pub artist: Option<(String, String)>,
+    pub category: Option<(String, Option<String>, String)>,
 }
 
 impl Picks {
     pub fn any(&self) -> bool {
-        self.picked.is_some() || self.opened.is_some() || self.artist.is_some()
+        self.picked.is_some() || self.opened.is_some() || self.artist.is_some() || self.category.is_some()
     }
 }
 

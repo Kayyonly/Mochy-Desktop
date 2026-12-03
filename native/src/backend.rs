@@ -11,6 +11,7 @@ use mochy_core::link::{DeviceView, LinkHub, LinkStateView, PairingView, PlayerMi
 use mochy_core::local::LocalMusic;
 use mochy_core::lyrics::models::{Lyrics, LyricsProvider, LyricsQuery};
 use mochy_core::lyrics::service::LyricsService;
+use mochy_core::recommend::{self, Recommender, RowKind, Taste};
 use mochy_core::youtube::innertube::InnerTube;
 use mochy_core::youtube::models::{ArtistPage, FeedSection, HomePage, MoodSection, NextResult, SearchSuggestions, SongItem, StreamInfo, WatchEndpoint, YTItem};
 use serde_json::{json, Value};
@@ -92,8 +93,12 @@ pub struct StorageStats {
 
 pub enum Reply {
     Home(Result<HomePage, String>),
+    // one kind of home's recommendation rows, sent as soon as it's ready rather than waiting on the slowest
+    Recommended(RowKind, Vec<FeedSection>),
     // a picture picked for the playlist sheet's cover
     PickedPicture(PathBuf),
+    // live shows and music videos off the pages of the artists played most
+    ArtistVideos { live: Vec<SongItem>, music: Vec<SongItem> },
     Collection { id: CollectionId, result: Result<Collection, String> },
     Image { key: String, pixels: Option<Pixels> },
     // the lyrics found, and every source that answered, for the source picker
@@ -228,6 +233,7 @@ pub enum LinkReply {
 
 enum Request {
     Home,
+    Recommend { hide_explicit: bool },
     Image { key: String, url: String, width: u32, height: u32, blur: f32, fit: bool },
     Lyrics(SongItem, LyricsPick),
     LyricsScan(SongItem),
@@ -320,6 +326,7 @@ impl Backend {
                 runtime.block_on(async move {
                     let innertube = InnerTube::new();
                     let lyrics = LyricsService::new(innertube.clone());
+                    let recommender = Recommender::new(innertube.clone());
                     let library = Library::new();
                     let local = LocalMusic::new(&library.data_dir());
                     let mods = Arc::new(tokio::sync::RwLock::new(modules::load(&library.data_dir())));
@@ -382,6 +389,7 @@ impl Backend {
 
                     while let Some(request) = incoming.recv().await {
                         let mods = mods.clone();
+                        let recommender = recommender.clone();
                         let (innertube, lyrics, library, local, link, outgoing, lib_outgoing, link_outgoing, wake) = (
                             innertube.clone(),
                             lyrics.clone(),
@@ -396,6 +404,10 @@ impl Backend {
                         tokio::spawn(async move {
                             let reply = match request {
                                 Request::Home => Some(Reply::Home(innertube.home(None).await)),
+                                Request::Recommend { hide_explicit } => {
+                                    recommend(&recommender, &library, hide_explicit, &outgoing, &wake).await;
+                                    None
+                                }
                                 Request::Image { key, url, width, height, blur, fit } => {
                                     Some(Reply::Image { key, pixels: fetch_image(&innertube, url, width, height, blur, fit).await })
                                 }
@@ -955,6 +967,10 @@ impl Backend {
         let _ = self.requests.send(Request::Home);
     }
 
+    pub fn recommend(&self, hide_explicit: bool) {
+        let _ = self.requests.send(Request::Recommend { hide_explicit });
+    }
+
     // blur softens it after scaling, fit preserves full aspect without cropping for transparent wordmarks
     pub fn image(&self, key: String, url: String, width: u32, height: u32, blur: f32, fit: bool) {
         let _ = self.requests.send(Request::Image { key, url, width, height, blur, fit });
@@ -1387,6 +1403,32 @@ fn clear_covers_cache(library: &Library) -> u64 {
     let freed = dir_bytes(&cache);
     let _ = std::fs::remove_dir_all(&cache);
     freed
+}
+
+// every recommendation row at once, each kind sent home the moment it lands, with the artist pages fetched once for all the rows that use them
+async fn recommend(recommender: &Recommender, library: &Library, hide_explicit: bool, out: &mpsc::Sender<Reply>, wake: &Wake) {
+    let send = |reply: Reply| {
+        if out.send(reply).is_ok() {
+            wake();
+        }
+    };
+    let taste = Taste::new(&library.listening().await);
+    let songs = async {
+        send(Reply::Recommended(RowKind::BecauseYouLike, recommender.because_you_like(&taste, hide_explicit).await));
+    };
+    let genres = async {
+        let (yours, fresh) = recommender.genres(&taste, hide_explicit).await;
+        send(Reply::Recommended(RowKind::YourGenre, yours));
+        send(Reply::Recommended(RowKind::NewGenre, fresh));
+    };
+    let artists = async {
+        let pages = recommender.artist_pages(&taste).await;
+        let (live, music) = recommend::artist_videos(&pages, hide_explicit);
+        send(Reply::ArtistVideos { live, music });
+        send(Reply::Recommended(RowKind::NewFromArtists, recommend::new_from_artists(&pages, hide_explicit).into_iter().collect()));
+        send(Reply::Recommended(RowKind::MoreLike, recommender.more_like(&taste, &pages, hide_explicit).await));
+    };
+    tokio::join!(songs, genres, artists);
 }
 
 async fn export_user_data(library: &Library, out: &mpsc::Sender<Reply>, wake: &Wake) {

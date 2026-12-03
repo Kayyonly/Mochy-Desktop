@@ -48,6 +48,25 @@ pub struct PlayEvent {
     pub played_at: i64,
 }
 
+// a song dropped in its first seconds, so it and an artist skipped again and again stay out of recommendations for a while (ListeningSignals.kt)
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Skip {
+    pub song_id: String,
+    pub artists: Vec<String>,
+    pub at: i64,
+}
+
+// what home's recommendations grow from, the last three months of plays, the newest likes, recent skips and this month's artists
+#[derive(Clone, Debug, Default)]
+pub struct Listening {
+    pub plays: Vec<(SongItem, i64)>,
+    pub liked: Vec<SongItem>,
+    pub skips: Vec<Skip>,
+    // youtube artists by plays in the last 30 days, id, name and plays, most first
+    pub top_artists: Vec<(String, String, usize)>,
+}
+
 // one change made here that the paired devices haven't heard about yet, a like, an unlike or a play
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -290,6 +309,8 @@ struct StoreData {
     journal_seq: u64,
     #[serde(default)]
     mirrored: Vec<MirroredPlaylist>,
+    #[serde(default)]
+    skips: Vec<Skip>,
     // keeps top-level fields from other builds intact when saving the shared file
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
@@ -486,16 +507,61 @@ impl Library {
 
     // a play that's over, how long it was really heard, which is what the other devices count towards their stats
     pub async fn record_listen(&self, song: SongItem, started_at: i64, listened_ms: i64) {
-        if listened_ms < 5_000 {
+        let skipped = is_skip(&song, listened_ms);
+        if listened_ms < 5_000 && !skipped {
             return;
         }
         let mut store = self.data.write().await;
-        let entry = Self::upsert_song(&mut store, &song);
-        entry.listened_ms += listened_ms;
-        if Self::journaled(&song) {
-            Self::journal(&mut store, "play", &song.id, started_at, listened_ms);
+        if skipped {
+            let artists = song.artists.iter().map(|a| a.name.clone()).collect();
+            store.skips.push(Skip { song_id: song.id.clone(), artists, at: Self::now_ms() });
+            if store.skips.len() > MAX_SKIPS {
+                let drop = store.skips.len() - MAX_SKIPS;
+                store.skips.drain(..drop);
+            }
+        }
+        if listened_ms >= 5_000 {
+            let entry = Self::upsert_song(&mut store, &song);
+            entry.listened_ms += listened_ms;
+            if Self::journaled(&song) {
+                Self::journal(&mut store, "play", &song.id, started_at, listened_ms);
+            }
         }
         self.save(&store).await;
+    }
+
+    // what the recommendations need, read in one go so home builds its rows without holding the library
+    pub async fn listening(&self) -> Listening {
+        let store = self.data.read().await;
+        let now = Self::now_ms();
+        let song = |id: &str| store.songs.get(id).map(|s| s.item.clone());
+        let plays = store
+            .events
+            .iter()
+            .filter(|e| now - e.played_at <= 90 * DAY_MS)
+            .filter_map(|e| Some((song(&e.song_id)?, e.played_at)))
+            .collect();
+
+        let mut liked: Vec<&LibrarySong> = store.songs.values().filter(|s| s.liked_at.is_some()).collect();
+        liked.sort_by_key(|s| std::cmp::Reverse(s.liked_at));
+        let liked = liked.into_iter().take(50).map(|s| s.item.clone()).collect();
+
+        let skips = store.skips.iter().filter(|s| now - s.at <= 14 * DAY_MS).cloned().collect();
+
+        let mut artists: HashMap<String, (String, usize)> = HashMap::new();
+        for event in store.events.iter().filter(|e| now - e.played_at <= 30 * DAY_MS) {
+            let Some(entry) = store.songs.get(&event.song_id) else { continue };
+            for artist in &entry.item.artists {
+                // only youtube channels have a page to grow rows from
+                let Some(id) = artist.id.as_deref().filter(|id| id.starts_with("UC")) else { continue };
+                artists.entry(id.to_string()).or_insert_with(|| (artist.name.clone(), 0)).1 += 1;
+            }
+        }
+        let mut top_artists: Vec<(String, String, usize)> = artists.into_iter().map(|(id, (name, plays))| (id, name, plays)).collect();
+        top_artists.sort_by(|a, b| b.2.cmp(&a.2));
+        top_artists.truncate(14);
+
+        Listening { plays, liked, skips, top_artists }
     }
 
     // the playlists made on this computer with their songs, for a device to keep a copy of
@@ -1119,14 +1185,48 @@ impl Library {
     }
 }
 
+const DAY_MS: i64 = 86_400_000;
+
 // a fresh id for a playlist about to be made
 pub fn new_playlist_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+// the newest skips kept across launches, the same as the phone
+const MAX_SKIPS: usize = 200;
+
+// a song left in its first 30 seconds and before its halfway point, not counting one never heard or a short intro (ListeningSignals.onTrackLeft)
+fn is_skip(song: &SongItem, listened_ms: i64) -> bool {
+    let duration_ms = song.duration.unwrap_or(0) * 1000;
+    if listened_ms < 300 || (1..40_000).contains(&duration_ms) {
+        return false;
+    }
+    listened_ms < 30_000 && (duration_ms <= 0 || listened_ms < duration_ms / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_early_leave_counts_as_a_skip() {
+        let song = |secs: i64| SongItem {
+            id: "s".into(),
+            title: "Song".into(),
+            artists: vec![],
+            album: None,
+            duration: Some(secs),
+            thumbnail: String::new(),
+            explicit: false,
+            music_video_type: None,
+            source: None,
+        };
+        assert!(is_skip(&song(200), 8_000));
+        assert!(!is_skip(&song(200), 100));
+        assert!(!is_skip(&song(200), 45_000));
+        assert!(!is_skip(&song(30), 8_000));
+        assert!(!is_skip(&song(50), 28_000));
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mochy-lib-test-{tag}-{}", Uuid::new_v4()));

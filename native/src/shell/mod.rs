@@ -70,6 +70,9 @@ pub enum PaneTab {
     Lyrics,
 }
 
+// a genre opened from a home row has no tile colour to carry over, so it gets the tiles' plain grey
+const GENRE_GREY: Color = Color::hex(0x333333);
+
 pub struct Shell {
     pub tab: Tab,
     pub sidebar_open: bool,
@@ -564,7 +567,13 @@ impl Shell {
     // one answer from the backend that doesn't need the gpu, the ones that do wait for the next drawn frame
     fn take_reply(&mut self, reply: Reply) {
         match reply {
-            Reply::Home(Ok(page)) => self.home.set_feed(Feed::Ready(page)),
+            Reply::Home(Ok(page)) => {
+                self.home.set_feed(Feed::Ready(page));
+                // asked for once the feed is in, so the settings are known by then
+                self.backend.recommend(self.settings.hide_explicit);
+            }
+            Reply::Recommended(kind, rows) => self.home.set_recommended(kind, rows),
+            Reply::ArtistVideos { live, music } => self.home.set_artist_videos(live, music),
             Reply::Home(Err(e)) => {
                 eprintln!("home feed failed: {e}");
                 self.home.set_feed(Feed::Failed);
@@ -850,6 +859,9 @@ impl Shell {
         if let Some((id, name)) = picks.artist {
             self.open_artist(id, name, from);
         }
+        if let Some((browse_id, params, title)) = picks.category {
+            self.open_category(browse_id, params, title);
+        }
         if let Some(item) = picks.menu {
             sheet::open_item(self, item, id("pointer-menu"), ui.input.pointer);
         }
@@ -882,6 +894,15 @@ impl Shell {
         }
         self.play_list(songs, 0);
         true
+    }
+
+    // a genre row's header on home opens that genre the way its tile in search does
+    fn open_category(&mut self, browse_id: String, params: Option<String>, title: String) {
+        self.tab = Tab::Search;
+        self.close_route();
+        self.close_artist();
+        self.backend.category(&browse_id, params.as_deref());
+        self.search.category = Some(crate::pages::search::Category { title, color: GENRE_GREY, browse_id, items: None });
     }
 
     pub fn route_waiting(&self) -> bool {

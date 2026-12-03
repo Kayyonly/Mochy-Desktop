@@ -1035,6 +1035,21 @@ impl InnerTube {
         })
     }
 
+    // the shelves on a song's related tab, songs, albums, artists and playlists like it
+    pub async fn related(&self, browse_id: &str) -> Result<Vec<FeedSection>, String> {
+        let response = self
+            .post("browse", &YouTubeClient::WEB_REMIX, json!({ "browseId": browse_id }), &[])
+            .await?;
+        Ok(response
+            .get("contents")
+            .get("sectionListRenderer")
+            .get("contents")
+            .array()
+            .iter()
+            .filter_map(renderers::section)
+            .collect())
+    }
+
     pub async fn lyrics(&self, browse_id: &str) -> Result<Option<String>, String> {
         let response = self
             .post(

@@ -11,7 +11,9 @@ use crate::theme::{bold, font, ACCENT, SURFACE, TEXT, TEXT_SECONDARY};
 use crate::ui::{col, div, id, row, text, El, Ui};
 use crate::widgets::bounce;
 use mochy_core::library::{LibrarySnapshot, PlaylistSummary};
+use mochy_core::recommend::RowKind;
 use mochy_core::youtube::models::{FeedSection, HomePage, PlaylistItem, SongItem, YTItem};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 // the top bar's height, deep enough for the pill and sharp where it meets the page
@@ -31,9 +33,19 @@ pub struct Home {
     pub hero: Hero,
     ambient: Rc<RuntimeShader>,
     library: Option<LibrarySnapshot>,
-    // built once when the feed or library changes, never inside a frame
+    recommended: Recommended,
+    // built once when the feed, library or recommendations change, never inside a frame
     rows: Vec<Row>,
     rows_built: bool,
+}
+
+// home's recommendation rows by kind as they arrive, put in the phone's order, and the video rows from the artists played most
+#[derive(Default)]
+struct Recommended {
+    by_kind: HashMap<RowKind, Vec<FeedSection>>,
+    categories: Vec<FeedSection>,
+    live_shows: Vec<SongItem>,
+    music_videos: Vec<SongItem>,
 }
 
 impl Home {
@@ -43,9 +55,32 @@ impl Home {
             hero: Hero::new(greeting()),
             ambient: renderer.shader(gpu, include_str!("../shaders/ambient.agsl"))?,
             library: None,
+            recommended: Recommended::default(),
             rows: Vec::new(),
             rows_built: false,
         })
+    }
+
+    // one kind of recommendation row landed, and an empty one is a failed request so the rows already shown stay
+    pub fn set_recommended(&mut self, kind: RowKind, rows: Vec<FeedSection>) {
+        if rows.is_empty() {
+            return;
+        }
+        let r = &mut self.recommended;
+        r.by_kind.insert(kind, rows);
+        let of = |kind| r.by_kind.get(&kind).map_or(&[][..], Vec::as_slice);
+        r.categories = sections::categories(of(RowKind::BecauseYouLike), of(RowKind::MoreLike), of(RowKind::YourGenre), of(RowKind::NewFromArtists), of(RowKind::NewGenre));
+        self.rebuild_rows();
+    }
+
+    pub fn set_artist_videos(&mut self, live: Vec<SongItem>, music: Vec<SongItem>) {
+        if !live.is_empty() {
+            self.recommended.live_shows = live;
+        }
+        if !music.is_empty() {
+            self.recommended.music_videos = music;
+        }
+        self.rebuild_rows();
     }
 
     // updates the hero greeting when the user sets a profile name in onboarding
@@ -75,7 +110,7 @@ impl Home {
             self.rows_built = false;
             return;
         };
-        self.rows = arrange_rows(&page.sections, self.library.as_ref());
+        self.rows = arrange_rows(&page.sections, self.library.as_ref(), &self.recommended);
         self.rows_built = true;
     }
 
@@ -206,10 +241,11 @@ fn greeting() -> String {
     }
 }
 
-// fills the own sections from the library snapshot and orders every home row the phone's way
-fn arrange_rows(feed: &[FeedSection], library: Option<&LibrarySnapshot>) -> Vec<Row> {
+// fills the own sections from the library snapshot and the recommendations, and orders every home row the phone's way
+fn arrange_rows(feed: &[FeedSection], library: Option<&LibrarySnapshot>, picked: &Recommended) -> Vec<Row> {
+    let recommended = Own { categories: &picked.categories, live_shows: &picked.live_shows, music_videos: &picked.music_videos, ..Own::default() };
     let Some(snap) = library else {
-        return sections::arrange(feed, &Own::default());
+        return sections::arrange(feed, &recommended);
     };
     let liked = (!snap.liked_songs.is_empty()).then(|| PlaylistItem {
         id: LOCAL_LIKED_ID.to_string(),
@@ -226,9 +262,11 @@ fn arrange_rows(feed: &[FeedSection], library: Option<&LibrarySnapshot>) -> Vec<
         liked: liked.as_ref(),
         pinned: &pinned,
         most_played: &most_played,
+        // the phone's history is the same recent plays, shown as a track list
+        history: &snap.recent_songs,
         your_playlists: &your_playlists,
         forgotten: &snap.forgotten_favorites,
-        ..Own::default()
+        ..recommended
     };
     sections::arrange(feed, &own)
 }
@@ -274,8 +312,8 @@ mod tests {
             liked_songs: vec![song("l1")],
             recent_songs: vec![song("r1")],
             playlists: vec![
-                PlaylistSummary { id: "p1".into(), name: "Gym".into(), created_at: 1, song_ids: vec!["r1".into()], is_pinned: true, covers: vec!["https://covers/r1".into()], cover: Some("bl".into()), device_name: None, device_id: None },
-                PlaylistSummary { id: "p2".into(), name: "Chill".into(), created_at: 2, song_ids: vec![], is_pinned: false, covers: vec![], cover: None, device_name: None, device_id: None },
+                PlaylistSummary { id: "p1".into(), name: "Gym".into(), created_at: 1, song_ids: vec!["r1".into()], is_pinned: true, covers: vec!["https://covers/r1".into()], cover: Some("bl".into()), description: None, device_name: None, device_id: None },
+                PlaylistSummary { id: "p2".into(), name: "Chill".into(), created_at: 2, song_ids: vec![], is_pinned: false, covers: vec![], cover: None, description: None, device_name: None, device_id: None },
             ],
             on_repeat: None,
             forgotten_favorites: vec![song("f1")],
@@ -284,7 +322,7 @@ mod tests {
             device_playlists: vec![],
         };
         let feed = vec![FeedSection { title: "Quick picks".into(), label: None, thumbnail: None, more_browse_id: None, more_params: None, items: vec![YTItem::Song(song("y1"))] }];
-        let rows = arrange_rows(&feed, Some(&snap));
+        let rows = arrange_rows(&feed, Some(&snap), &Recommended::default());
         let summary: Vec<(Kind, Look)> = rows.iter().map(|r| (r.kind, r.look)).collect();
         assert_eq!(
             summary,
@@ -292,6 +330,7 @@ mod tests {
                 (Kind::RecentlyPlayed, Look::Covers),
                 (Kind::Pinned, Look::Covers),
                 (Kind::MostPlayed, Look::Ranked),
+                (Kind::History, Look::Tracks),
                 (Kind::YourPlaylists, Look::Covers),
                 (Kind::DontForget, Look::Tracks),
                 (Kind::Feed(0), Look::Auto),
