@@ -751,14 +751,19 @@ impl Shell {
 
     // how long the event loop can sleep before the next frame, zero for live animations, a timer for slow ticks, none when idle
     pub fn next_wakeup(&self, ui: &Ui, viewport_h: f32, time: f32) -> Option<Duration> {
-        if self.onboarding.active() || !self.pending_images.is_empty() || self.full_open || self.full_progress.is_some() {
+        if self.onboarding.active() || !self.pending_images.is_empty() || self.full_progress.is_some() {
             return Some(Duration::ZERO);
         }
         let buffering = self.current.is_some() && (self.player.buffering() || !self.player.has_song()) && self.player.error().is_none();
         if buffering {
             return Some(Duration::ZERO);
         }
-        if self.playing() && self.pane == Some(PaneTab::Lyrics) {
+        let synced_lyrics = matches!(&self.lyrics, LyricsState::Found(f) if f.is_synced);
+        if self.full_open {
+            if (self.playing() && !self.queue_open && synced_lyrics) || self.yt_ambient.is_fading(time) {
+                return Some(Duration::ZERO);
+            }
+        } else if self.playing() && self.pane == Some(PaneTab::Lyrics) && synced_lyrics {
             return Some(Duration::ZERO);
         }
         let mut soonest: Option<Duration> = None;
@@ -768,7 +773,16 @@ impl Shell {
                 None => d,
             });
         };
-        if self.tab == Tab::Home && self.route.is_none() {
+        if self.full_open {
+            // the backdrop warp drifts gently over a 48px cover, so 30hz playing and 20hz paused look just as liquid at half the gpu cost
+            if self.settings.animated_backgrounds && self.yt_video_image.is_none() {
+                push(Duration::from_millis(if self.playing() { 33 } else { 50 }));
+            }
+            if let Some(left) = player::controls_hide_in(self, time) {
+                push(Duration::from_secs_f32(left.max(0.05)));
+            }
+        }
+        if !self.full_open && self.tab == Tab::Home && self.route.is_none() {
             if matches!(self.home.feed, Feed::Loading) {
                 return Some(Duration::ZERO);
             }
@@ -784,10 +798,10 @@ impl Shell {
             // a 2px progress line moves less than a pixel every 250ms, so 4hz looks identical and keeps idle gpu near zero
             push(Duration::from_millis(250));
         }
-        if ui.has_focus() {
+        if !self.full_open && ui.has_focus() {
             push(Duration::from_millis(500));
         }
-        if self.remote_open && self.link_state.as_ref().and_then(|s| s.remote.as_ref()).is_some_and(|r| r.playing) {
+        if !self.full_open && self.remote_open && self.link_state.as_ref().and_then(|s| s.remote.as_ref()).is_some_and(|r| r.playing) {
             push(Duration::from_millis(500));
         }
         if self.sleep_timer.is_running() {

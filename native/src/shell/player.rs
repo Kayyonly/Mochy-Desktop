@@ -67,6 +67,10 @@ impl VideoAmbient {
         self.start = time;
     }
 
+    pub(super) fn is_fading(&self, time: f32) -> bool {
+        self.last_raw.is_some() && VIDEO_AMBIENT_FADE_SECS > 0.0 && (time - self.start) < VIDEO_AMBIENT_FADE_SECS
+    }
+
     pub(super) fn colors(&self, time: f32) -> (Color, Color, Color) {
         let t = if VIDEO_AMBIENT_FADE_SECS <= 0.0 {
             1.0
@@ -143,6 +147,21 @@ const TITLE_GLARE: f32 = 0.30;
 
 // seconds after leaving the player controls area while playing before the buttons tuck away and the seek bar settles down
 const CONTROLS_IDLE_SECS: f32 = 1.6;
+
+// tells the event loop when the player controls should wake up to auto-hide
+pub(super) fn controls_hide_in(shell: &Shell, time: f32) -> Option<f32> {
+    if !shell.playing()
+        || shell.queue_open
+        || shell.sheet.is_open()
+        || shell.settings_ui.open
+        || shell.full_progress.is_some()
+        || shell.fp_controls_at <= 0.0
+    {
+        return None;
+    }
+    let left = CONTROLS_IDLE_SECS - (time - shell.fp_controls_at);
+    (left > 0.0).then_some(left)
+}
 
 // grows from the pill's own rectangle to the whole window, the panel rounds out mid flight and lands square with the content scaling along
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, open: f32, from: Rect, time: f32) {
