@@ -88,6 +88,9 @@ pub(crate) struct Scroll {
 const SWIPE_BACK: f32 = 110.0;
 const SWIPE_PAUSE: f32 = 0.25;
 
+// how far a swipe travels before it picks sideways or up and down for good
+const AXIS_SLOP: f32 = 4.0;
+
 pub struct Ui {
     pub input: Input,
     pub icons: Icons,
@@ -104,6 +107,10 @@ pub struct Ui {
     swipe_at: f32,
     swipe_spent: bool,
     went_back: bool,
+    // the way the current trackpad swipe or finger picked, when it last moved, and what it travelled before picking
+    swipe_axis: Option<Axis>,
+    swipe_axis_at: f32,
+    swipe_undecided: (f32, f32),
     anims: anim::Anims,
     scrolls: HashMap<Id, Scroll>,
     // when each scroll view last moved under the wheel, so things that scroll on their own can stay out of the way
@@ -138,6 +145,9 @@ impl Ui {
             swipe_at: 0.0,
             swipe_spent: false,
             went_back: false,
+            swipe_axis: None,
+            swipe_axis_at: 0.0,
+            swipe_undecided: (0.0, 0.0),
             anims: anim::Anims::default(),
             scrolls: HashMap::new(),
             wheeled: HashMap::new(),
@@ -166,6 +176,7 @@ impl Ui {
         self.clicked = None;
         self.context = if self.input.secondary { self.hot } else { None };
         self.went_back = self.input.back;
+        self.lock_swipe_axis(time);
         self.track_swipe(time, rows);
         if self.input.pressed {
             self.active = self.hot;
@@ -332,6 +343,38 @@ impl Ui {
     // the mouse's back button, or two fingers swiped right across something that couldn't scroll that way
     pub fn went_back(&self) -> bool {
         self.went_back
+    }
+
+    // a swipe is never perfectly straight, so it keeps to the way it started, otherwise the page drifts while a shelf slides
+    fn lock_swipe_axis(&mut self, time: f32) {
+        let (dx, dy) = (self.input.scroll_x_direct, self.input.scroll_direct);
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        if time - self.swipe_axis_at > SWIPE_PAUSE {
+            self.swipe_axis = None;
+            self.swipe_undecided = (0.0, 0.0);
+        }
+        self.swipe_axis_at = time;
+        let axis = match self.swipe_axis {
+            Some(axis) => axis,
+            None => {
+                let (x, y) = (self.swipe_undecided.0 + dx, self.swipe_undecided.1 + dy);
+                if x.abs().max(y.abs()) < AXIS_SLOP {
+                    self.swipe_undecided = (x, y);
+                    (self.input.scroll_x_direct, self.input.scroll_direct) = (0.0, 0.0);
+                    return;
+                }
+                // the few points held back while deciding still count, so nothing feels lost
+                (self.input.scroll_x_direct, self.input.scroll_direct) = (x, y);
+                self.swipe_undecided = (0.0, 0.0);
+                *self.swipe_axis.insert(if x.abs() > y.abs() { Axis::X } else { Axis::Y })
+            }
+        };
+        match axis {
+            Axis::X => self.input.scroll_direct = 0.0,
+            Axis::Y => self.input.scroll_x_direct = 0.0,
+        }
     }
 
     // the trackpad's sideways swipes that no shelf could use add up into a back gesture, once per swipe

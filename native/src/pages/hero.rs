@@ -19,6 +19,11 @@ const ART_H: f32 = 720.0;
 const AUTO_TURN_SECS: f32 = 5.5;
 const GACHA_AUTO_TURN_SECS: f32 = 11.0;
 
+// horizontal swipe threshold, silence needed to end momentum and minimum gap between turns
+const SWIPE_THRESHOLD: f32 = 46.0;
+const SWIPE_QUIET_SECS: f32 = 0.28;
+const SWIPE_COOLDOWN_SECS: f32 = 0.45;
+
 // the gacha pointer's coral
 const POINTER_CORAL: Color = Color::hex(0xf0908d);
 
@@ -219,6 +224,8 @@ pub struct Hero {
     swipe_travel: f32,
     last_swipe: f32,
     last_swipe_fire: f32,
+    swipe_spent: bool,
+    swipe_dir: f32,
     gacha: Gacha,
     // tracks what the cards were last built from so we only rebuild when the feed or current song changes
     built_signature: u64,
@@ -235,8 +242,10 @@ impl Hero {
             slide: None,
             last_turn: 0.0,
             swipe_travel: 0.0,
-            last_swipe: 0.0,
+            last_swipe: -10.0,
             last_swipe_fire: -10.0,
+            swipe_spent: false,
+            swipe_dir: 0.0,
             gacha: Gacha::default(),
             built_signature: 0,
         }
@@ -325,25 +334,9 @@ impl Hero {
             }
         }
 
-        // two-finger horizontal trackpad swipe over the hero turns cards cleanly
+        // one card per swipe gesture so trackpad momentum never double turns the hero
         let over_hero = ui.pointer_in(id("home-hero"));
-        let dx = ui.input.raw_scroll_x();
-        let dy = ui.input.raw_scroll_y();
-        if over_hero && dx.abs() > dy.abs() && dx.abs() >= 2.0 {
-            if now - self.last_swipe > 0.18 {
-                self.swipe_travel = 0.0;
-            }
-            self.swipe_travel += dx;
-            self.last_swipe = now;
-            if self.swipe_travel.abs() > 42.0 && now - self.last_swipe_fire > 0.62 {
-                self.last_swipe_fire = now;
-                let step = if self.swipe_travel > 0.0 { 1 } else { -1 };
-                self.swipe_travel = 0.0;
-                self.step(step, now);
-            }
-        } else if now - self.last_swipe > 0.18 {
-            self.swipe_travel = 0.0;
-        }
+        self.handle_swipe(over_hero, ui.input.raw_scroll_x(), ui.input.raw_scroll_y(), now);
 
         // auto-advance when idle, unhovered, and near the top of the page
         let gacha_busy = self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha && !matches!(self.gacha.phase, GachaPhase::Idle));
@@ -357,6 +350,45 @@ impl Hero {
         }
 
         action
+    }
+
+    // latches after firing so trackpad momentum tails never fire a second card turn
+    fn handle_swipe(&mut self, over_hero: bool, dx: f32, dy: f32, now: f32) {
+        let horiz = dx.abs() > 0.1 && dx.abs() >= dy.abs();
+        if !over_hero || !horiz {
+            if now - self.last_swipe > SWIPE_QUIET_SECS {
+                self.swipe_travel = 0.0;
+                self.swipe_spent = false;
+            }
+            return;
+        }
+        if self.swipe_spent {
+            let reversed = dx.signum() != self.swipe_dir && dx.abs() >= 14.0 && now - self.last_swipe_fire >= SWIPE_COOLDOWN_SECS;
+            if reversed {
+                self.swipe_spent = false;
+                self.swipe_travel = 0.0;
+            } else {
+                self.last_swipe = now;
+                self.swipe_travel = 0.0;
+                return;
+            }
+        }
+        if now - self.last_swipe > SWIPE_QUIET_SECS || (self.swipe_travel != 0.0 && dx.signum() != self.swipe_travel.signum()) {
+            self.swipe_travel = 0.0;
+        }
+        self.last_swipe = now;
+        if now - self.last_swipe_fire < SWIPE_COOLDOWN_SECS || dx.abs() < 1.5 {
+            return;
+        }
+        self.swipe_travel += dx;
+        if self.swipe_travel.abs() >= SWIPE_THRESHOLD {
+            let step = if self.swipe_travel > 0.0 { 1 } else { -1 };
+            self.swipe_dir = step as f32;
+            self.swipe_spent = true;
+            self.swipe_travel = 0.0;
+            self.last_swipe_fire = now;
+            self.step(step, now);
+        }
     }
 
     pub fn step(&mut self, delta: isize, now: f32) {
@@ -1246,5 +1278,38 @@ mod tests {
         assert!(hero_ease(0.0).abs() < 1e-4);
         assert!((hero_ease(1.0) - 1.0).abs() < 1e-4);
         assert!(hero_ease(0.5) > 0.7);
+    }
+
+    #[test]
+    fn single_swipe_with_long_momentum_only_turns_once() {
+        let mut hero = Hero::new("Hello".into());
+        let page = HomePage {
+            chips: vec![],
+            sections: vec![FeedSection {
+                title: "Quick picks".into(),
+                label: None,
+                thumbnail: None,
+                more_browse_id: None,
+                more_params: None,
+                items: (0..6).map(|i| YTItem::Song(sample_song(&format!("s{i}"), &format!("Song {i}")))).collect(),
+            }],
+            continuation: None,
+        };
+        hero.sync(Some(&page), None, 0.0);
+        assert_eq!(hero.index, 0);
+
+        // simulate one flick followed by 1.2s of decaying trackpad momentum
+        for step in 0..75 {
+            let t = 1.0 + step as f32 * 0.016;
+            let dx = (28.0 * (-step as f32 * 0.045).exp()).max(0.5);
+            hero.handle_swipe(true, dx, 0.0, t);
+        }
+        assert_eq!(hero.index, 1, "momentum tail must not trigger a second card turn");
+
+        // after the gesture stops cleanly, a second swipe turns to card 2
+        hero.handle_swipe(true, 0.0, 0.0, 2.7);
+        hero.handle_swipe(true, 30.0, 0.0, 2.72);
+        hero.handle_swipe(true, 30.0, 0.0, 2.74);
+        assert_eq!(hero.index, 2);
     }
 }

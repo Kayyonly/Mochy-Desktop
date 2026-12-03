@@ -51,6 +51,10 @@ struct Follow {
     start: f32,
     // how far each row trails its place, and how fast it's catching up
     lags: Vec<(f32, f32)>,
+    // the scroll the rows were drawn at last frame, since their rects are a frame old
+    drawn_at: f32,
+    // whether someone was scrolling by hand last frame, so letting go starts a fresh glide back
+    held: bool,
 }
 
 fn line_id(look: &LyricsLook, i: usize) -> Id {
@@ -101,11 +105,15 @@ pub(crate) fn follow(ui: &mut Ui, look: &LyricsLook, state: &LyricsState, sung: 
     let mut f = std::mem::take(ui.memory::<Follow>(follow_id(look)));
     f.lags.resize(rows, (0.0, 0.0));
 
+    let let_go = f.held && !hands_off;
+    f.held = hands_off;
+
     if let Some((sung, line, view)) = place {
         let lag = f.lags.get(sung).map_or(0.0, |l| l.0);
-        let target = (line.y - lag - view.y + offset - view.h * look.follow_at).max(0.0);
-        let jump = !look.animations || f.line.is_none() || (target - offset).abs() > view.h * 0.8;
-        if f.line != Some(sung) || (target - f.to).abs() > 2.0 {
+        let target = (line.y - lag - view.y + f.drawn_at - view.h * look.follow_at).max(0.0);
+        // a far jump snaps, but never while someone is reading elsewhere, and letting go glides back instead
+        let jump = !hands_off && !let_go && (!look.animations || f.line.is_none() || (target - offset).abs() > view.h * 0.8);
+        if f.line != Some(sung) || (target - f.to).abs() > 2.0 || let_go {
             f.from = if jump { target } else { offset };
             f.to = target;
             f.start = now;
@@ -119,9 +127,11 @@ pub(crate) fn follow(ui: &mut Ui, look: &LyricsLook, state: &LyricsState, sung: 
             let u = if !look.animations { 1.0 } else { ((now - f.start) / RECENTER_SECS).clamp(0.0, 1.0) };
             let v = f.from + (f.to - f.from) * Curve::Recenter.at(u);
             let moved = v - offset;
+            // the chain trail is for stepping a line or two, a long glide back would stretch the rows apart
+            let short = (f.to - f.from).abs() < view.h * 0.8;
             if moved.abs() > 0.01 {
                 ui.scroll_to(look.view, v);
-                if look.animations {
+                if look.animations && short {
                     // rows below the sung line stay where they were for a moment, so the list follows through like a chain
                     for lag in f.lags.iter_mut().skip(sung + 1).take(STAGGER_ROWS * 2) {
                         lag.0 += moved;
@@ -152,6 +162,7 @@ pub(crate) fn follow(ui: &mut Ui, look: &LyricsLook, state: &LyricsState, sung: 
     if busy {
         ui.keep_moving();
     }
+    f.drawn_at = ui.scroll_offset(look.view);
     *ui.memory::<Follow>(follow_id(look)) = f;
 }
 
