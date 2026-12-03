@@ -95,6 +95,7 @@ fn map_scroll_delta(delta: MouseScrollDelta, scale: f64, linux: bool) -> (f32, f
 
 // the desktop start: the checks and headless modes first, then the window
 pub fn run() {
+    tune_allocator();
     let args: Vec<String> = std::env::args().collect();
     let gpu_prefs = gfx::GpuPrefs::from_args(&args);
     if args.iter().any(|a| a == "--audio-check") {
@@ -1110,6 +1111,24 @@ fn os_trim_memory() {
 
 #[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 fn os_trim_memory() {}
+
+// glibc gives every busy thread its own heap and holds on to big freed buffers, so ram on linux climbed far past what the app was really using
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_allocator() {
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+    extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // two heaps for the whole app, and covers, video frames and songs past 256 kib get their own mapping that goes straight back on free
+    unsafe {
+        let _ = mallopt(M_ARENA_MAX, 2);
+        let _ = mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_allocator() {}
 
 // wayland has an xdg toplevel behind every window, x11 never does
 #[cfg(target_os = "linux")]
