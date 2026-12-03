@@ -93,7 +93,7 @@ Icon=mochy
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Music;Player;
-StartupWMClass=mochy-native
+StartupWMClass=mochy
 EOF
 
   # refresh launcher caches when the desktop tools are available

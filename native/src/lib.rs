@@ -5,6 +5,8 @@ mod backend;
 mod canvas;
 mod gfx;
 mod images;
+#[cfg(target_os = "linux")]
+mod mpris;
 mod pages;
 mod shell;
 mod system;
@@ -41,6 +43,9 @@ const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 // short wait after the last frame so a gpu poll retires finished staging buffers
 const POST_FRAME_POLL_DELAY: Duration = Duration::from_millis(150);
 
+// on linux a redraw still missing this long after it was asked for means wayland stopped sending frames to a minimised window
+const FRAME_STALL: Duration = Duration::from_millis(250);
+
 // how close to the window's edge the pointer has to be to resize a window that has no frame of its own
 const RESIZE_EDGE: f32 = 6.0;
 
@@ -52,6 +57,19 @@ const TAP_SLOP: f32 = 10.0;
 
 // the strip along the top that drags the window anywhere no button sits, covering the full height of the floating pill
 const DRAG_STRIP: f32 = 76.0;
+
+// the keyboard's play, pause, stop and skip keys, as the shell's shortcut names
+fn media_shortcut(key: &Key) -> Option<&'static str> {
+    match key {
+        Key::Named(NamedKey::MediaPlayPause) => Some("media_play_pause"),
+        Key::Named(NamedKey::MediaPlay) => Some("media_play"),
+        Key::Named(NamedKey::MediaPause) => Some("media_pause"),
+        Key::Named(NamedKey::MediaStop) => Some("media_stop"),
+        Key::Named(NamedKey::MediaTrackNext) => Some("media_next"),
+        Key::Named(NamedKey::MediaTrackPrevious) => Some("media_prev"),
+        _ => None,
+    }
+}
 
 // wayland touchpads report smaller unaccelerated pixel deltas without os inertia, so scale and glide them on linux
 const LINUX_PIXEL_SCROLL_SCALE: f32 = 3.3;
@@ -155,6 +173,9 @@ struct Running {
     next_wake: Option<Instant>,
     // when the hidden-window playback tick runs next
     next_background: Option<Instant>,
+    // when a redraw was asked for that hasn't arrived, and whether it waited so long the window counts as hidden
+    redraw_pending_since: Option<Instant>,
+    frame_stalled: bool,
     post_frame_poll: Option<Instant>,
     next_idle_sweep: Option<Instant>,
     // the resize edge under the pointer on a frameless window, and when and where the top strip was last pressed
@@ -352,6 +373,13 @@ impl ApplicationHandler for App {
                         return;
                     }
                 }
+                // media keys work even while typing in a field, like they do in every other player
+                if let Some(media) = media_shortcut(&event.logical_key) {
+                    if !event.repeat && r.shell.shortcut(media, false, false) {
+                        r.dirty = true;
+                    }
+                    return;
+                }
                 // the mac's command key, ctrl everywhere else
                 let cmd = if cfg!(target_os = "macos") { r.modifiers.super_key() } else { r.modifiers.control_key() };
                 if r.ui.has_focus() {
@@ -411,6 +439,8 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                r.redraw_pending_since = None;
+                r.frame_stalled = false;
                 let size = r.window.inner_size();
                 if size.width > 0 && size.height > 0 && r.window.is_minimized() != Some(true) {
                     r.minimized = false;
@@ -431,7 +461,7 @@ impl ApplicationHandler for App {
         if let Some(r) = &mut self.running {
             r.dirty = true;
             if !r.is_hidden() {
-                r.window.request_redraw();
+                r.queue_redraw();
             }
         }
     }
@@ -445,14 +475,27 @@ impl ApplicationHandler for App {
         }
         #[cfg(target_os = "macos")]
         r.awake.set(r.shell.playing());
-        r.sync_background_state();
         let now = Instant::now();
+        if cfg!(target_os = "linux") && !r.frame_stalled && r.redraw_pending_since.is_some_and(|at| now.saturating_duration_since(at) >= FRAME_STALL) {
+            r.frame_stalled = true;
+        }
+        r.sync_background_state();
         if r.is_hidden() {
             // nothing is drawn, but backend replies and playback keep moving while hidden
             if r.dirty || (r.shell.needs_background() && r.next_background.is_none_or(|at| now >= at)) {
                 r.dirty = false;
                 r.shell.background(r.started.elapsed().as_secs_f32());
+                r.apply_window_request();
+                if r.close_requested {
+                    event_loop.exit();
+                    return;
+                }
                 r.next_background = r.shell.needs_background().then_some(now + BACKGROUND_TICK);
+            }
+            if !r.is_hidden() {
+                // mpris raised the window while it was hidden, so go round again and draw it
+                event_loop.set_control_flow(ControlFlow::Poll);
+                return;
             }
             if r.shell.needs_background() {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(r.next_background.unwrap_or(now + BACKGROUND_TICK)));
@@ -482,8 +525,12 @@ impl ApplicationHandler for App {
         if r.dirty || due {
             r.dirty = false;
             r.next_wake = None;
-            r.window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Wait);
+            r.queue_redraw();
+            // linux wakes once more to notice a redraw the compositor never delivers
+            match r.redraw_pending_since.filter(|_| cfg!(target_os = "linux")) {
+                Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at + FRAME_STALL)),
+                None => event_loop.set_control_flow(ControlFlow::Wait),
+            }
             return;
         }
         let mut soonest = r.next_wake;
@@ -495,6 +542,9 @@ impl ApplicationHandler for App {
         };
         if let Some(at) = r.post_frame_poll {
             push(at);
+        }
+        if let Some(at) = r.redraw_pending_since.filter(|_| cfg!(target_os = "linux")) {
+            push(at + FRAME_STALL);
         }
         if !r.focused && !r.unfocused_trimmed && r.shell.background_restriction() {
             if let Some(since) = r.unfocused_since {
@@ -529,6 +579,12 @@ impl Running {
         // windows and linux draw their own window buttons, so the system's title bar goes, and the taskbar gets the app's icon
         #[cfg(not(target_os = "macos"))]
         let attrs = attrs.with_decorations(false).with_window_icon(window_icon());
+        // wayland's app id and x11's window class both say mochy, so the desktop matches the window to mochy.desktop
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attrs.with_name("mochy", "mochy")
+        };
         #[cfg(target_os = "windows")]
         let attrs = {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -561,6 +617,12 @@ impl Running {
         let text = gfx::TextSystem::new_fast(wake.clone());
         let mut renderer = gfx::Renderer::new(&gpu, &text);
         let shell = shell::Shell::new(&gpu, &mut renderer, wake)?;
+        #[cfg(target_os = "linux")]
+        let shell = {
+            let mut shell = shell;
+            shell.start_mpris();
+            shell
+        };
         Ok(Self {
             window,
             surface: Some(surface),
@@ -584,6 +646,8 @@ impl Running {
             dirty: true,
             next_wake: None,
             next_background: None,
+            redraw_pending_since: None,
+            frame_stalled: false,
             post_frame_poll: None,
             next_idle_sweep: None,
             edge: None,
@@ -596,7 +660,7 @@ impl Running {
     }
 
     fn is_hidden(&self) -> bool {
-        self.surface.is_none() || self.os_occluded || self.surface_occluded || self.minimized
+        self.surface.is_none() || self.os_occluded || self.surface_occluded || self.minimized || self.frame_stalled
     }
 
     fn poll_gpu_nonblocking(&self) {
@@ -757,6 +821,12 @@ impl Running {
             surface.configure(&self.gpu.device, &self.config);
         }
         self.dirty = true;
+        self.queue_redraw();
+    }
+
+    // asks for a frame and remembers when, so a compositor that never sends it can be noticed
+    fn queue_redraw(&mut self) {
+        self.redraw_pending_since.get_or_insert_with(Instant::now);
         self.window.request_redraw();
     }
 
@@ -838,20 +908,7 @@ impl Running {
         self.post_frame_poll = Some(Instant::now() + POST_FRAME_POLL_DELAY);
         self.shell.maximized = self.window.is_maximized();
         self.shell.fullscreen = self.window.fullscreen().is_some();
-        match self.shell.window_request.take() {
-            Some(shell::WindowRequest::Minimize) => self.window.set_minimized(true),
-            Some(shell::WindowRequest::ToggleMaximize) => {
-                if self.window.fullscreen().is_some() {
-                    self.window.set_fullscreen(None);
-                } else {
-                    self.window.set_maximized(!self.window.is_maximized());
-                }
-            }
-            Some(shell::WindowRequest::ToggleFullscreen) => toggle_fullscreen(&self.window),
-            Some(shell::WindowRequest::ExitFullscreen) => self.window.set_fullscreen(None),
-            Some(shell::WindowRequest::Close) => self.close_requested = true,
-            None => {}
-        }
+        self.apply_window_request();
 
         if self.is_hidden() {
             self.dirty = false;
@@ -872,6 +929,42 @@ impl Running {
         } else {
             self.next_wake = None;
         }
+    }
+
+    // carries out what the shell asked of the window, from a button, a shortcut or mpris
+    fn apply_window_request(&mut self) {
+        match self.shell.window_request.take() {
+            Some(shell::WindowRequest::Minimize) => self.window.set_minimized(true),
+            Some(shell::WindowRequest::ToggleMaximize) => {
+                if self.window.fullscreen().is_some() {
+                    self.window.set_fullscreen(None);
+                } else {
+                    self.window.set_maximized(!self.window.is_maximized());
+                }
+            }
+            Some(shell::WindowRequest::ToggleFullscreen) => toggle_fullscreen(&self.window),
+            Some(shell::WindowRequest::ExitFullscreen) => self.window.set_fullscreen(None),
+            Some(shell::WindowRequest::Close) => self.close_requested = true,
+            #[cfg(target_os = "linux")]
+            Some(shell::WindowRequest::Raise) => self.raise(),
+            None => {}
+        }
+    }
+
+    // brings the window back for mpris, and wayland, which never lets an app take focus, only gets asked for attention
+    #[cfg(target_os = "linux")]
+    fn raise(&mut self) {
+        self.window.set_minimized(false);
+        self.window.set_visible(true);
+        self.window.focus_window();
+        if winit::platform::wayland::WindowExtWayland::xdg_toplevel(&*self.window).is_some() {
+            self.window.request_user_attention(Some(winit::window::UserAttentionType::Critical));
+        }
+        self.minimized = false;
+        self.os_occluded = false;
+        self.surface_occluded = false;
+        self.frame_stalled = false;
+        self.dirty = true;
     }
 }
 

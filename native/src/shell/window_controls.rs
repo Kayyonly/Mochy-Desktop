@@ -24,6 +24,9 @@ pub enum WindowRequest {
     ToggleFullscreen,
     ExitFullscreen,
     Close,
+    // mpris asked to bring the window forward
+    #[cfg(target_os = "linux")]
+    Raise,
 }
 
 // where the pill ends at the top, so the queue pane's header can sit just below it

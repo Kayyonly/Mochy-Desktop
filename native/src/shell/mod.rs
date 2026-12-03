@@ -204,6 +204,17 @@ pub struct Shell {
     artist_banner_visible: bool,
     backend: Backend,
     images: Images,
+    #[cfg(target_os = "linux")]
+    mpris: MprisState,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct MprisState {
+    service: Option<crate::mpris::MprisService>,
+    seek_seq: u64,
+    seek_hold: Option<(f64, std::time::Instant)>,
+    last_sent: Option<crate::mpris::MprisSnapshot>,
 }
 
 pub(crate) enum LyricsState {
@@ -356,6 +367,8 @@ impl Shell {
             artist_banner_visible: true,
             backend,
             images: Images::default(),
+            #[cfg(target_os = "linux")]
+            mpris: MprisState::default(),
         })
     }
 
@@ -447,6 +460,8 @@ impl Shell {
             renderer.remove_image(id);
         }
         self.onboarding.sync_resources(gpu, renderer);
+        #[cfg(target_os = "linux")]
+        self.poll_mpris();
         // compile the full player's warp and lyrics bloom shaders only once they're actually needed
         if self.warp.is_none() && (self.full_open || self.full_progress.is_some()) {
             if let Ok(shader) = renderer.shader(gpu, include_str!("../shaders/warp.agsl")) {
@@ -752,6 +767,8 @@ impl Shell {
 
     // keeps the music going while the window is hidden, taking the backend's answers and the player's news with nothing drawn
     pub fn background(&mut self, time: f32) {
+        #[cfg(target_os = "linux")]
+        self.poll_mpris();
         let replies: Vec<Reply> = self.backend.replies().collect();
         for reply in replies {
             self.take_reply(reply);
@@ -759,6 +776,8 @@ impl Shell {
         self.take_side_replies();
         self.tick_playback(time);
         self.tick_clock(time);
+        #[cfg(target_os = "linux")]
+        self.sync_mpris();
     }
 
     // the window was covered, minimised or shown again, and animated covers rest while nobody can see them
@@ -1184,6 +1203,25 @@ impl Shell {
         profiles::draw_gate(self, ui, scene, text, m.width, m.height);
         window_controls::draw(self, ui, scene, text, m.width);
         self.push_player_mirror(false);
+        #[cfg(target_os = "linux")]
+        self.sync_mpris();
+    }
+
+    pub(crate) fn note_mpris_seek(&mut self, target: f64) {
+        #[cfg(target_os = "linux")]
+        {
+            self.mpris.seek_seq = self.mpris.seek_seq.wrapping_add(1);
+            self.mpris.seek_hold = Some((target, std::time::Instant::now()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = target;
+    }
+
+    pub(crate) fn clear_mpris_seek_hold(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.mpris.seek_hold = None;
+        }
     }
 
     // keyboard shortcuts, true when one was used
@@ -1214,6 +1252,12 @@ impl Shell {
             ("right", true, false) => self.next(),
             ("left", true, false) => self.previous(),
             ("p", true, false) => self.full_open = !self.full_open && self.current.is_some(),
+            ("media_play_pause", false, false) => self.toggle_play(),
+            ("media_play", false, false) => self.resume_or_retry(),
+            ("media_pause", false, false) => self.pause_playback(),
+            ("media_stop", false, false) => self.stop_playback(),
+            ("media_next", false, false) => self.next(),
+            ("media_prev", false, false) => self.previous(),
             ("escape", false, false) => return self.step_back(),
             _ => return false,
         }
@@ -1744,6 +1788,211 @@ impl Shell {
             ui.render(scene, text, div().w_full().h_full().child(back), main);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+impl Shell {
+    pub fn start_mpris(&mut self) {
+        self.mpris.service = Some(crate::mpris::MprisService::start(self.wake.clone()));
+        self.sync_mpris();
+    }
+
+    pub(crate) fn poll_mpris(&mut self) {
+        let cmds: Vec<crate::mpris::MprisCommand> = match self.mpris.service.as_mut() {
+            Some(service) => service.poll_commands().collect(),
+            None => return,
+        };
+        for cmd in cmds {
+            match cmd {
+                crate::mpris::MprisCommand::Raise => {
+                    self.window_request = Some(WindowRequest::Raise);
+                }
+                crate::mpris::MprisCommand::Quit => {
+                    self.window_request = Some(WindowRequest::Close);
+                }
+                other if self.profiles.gate => {
+                    let _ = other;
+                }
+                crate::mpris::MprisCommand::Play => self.resume_or_retry(),
+                crate::mpris::MprisCommand::Pause => self.pause_playback(),
+                crate::mpris::MprisCommand::PlayPause => self.toggle_play(),
+                crate::mpris::MprisCommand::Stop => self.stop_playback(),
+                crate::mpris::MprisCommand::Next => self.next(),
+                crate::mpris::MprisCommand::Previous => self.previous(),
+                crate::mpris::MprisCommand::SeekOffset(offset) => {
+                    let dur = self.player.duration();
+                    let target = self.current_mpris_position() + offset;
+                    if dur > 0.0 && target >= dur {
+                        self.next();
+                    } else {
+                        self.seek(target.max(0.0));
+                    }
+                }
+                crate::mpris::MprisCommand::SeekTo(pos) => self.seek(pos),
+                crate::mpris::MprisCommand::SetLoop(mode) => {
+                    self.repeat = mode == crate::mpris::MprisLoop::Track;
+                    self.push_player_mirror(true);
+                }
+                crate::mpris::MprisCommand::SetShuffle(on) => {
+                    self.set_shuffle(on);
+                    self.push_player_mirror(true);
+                }
+                crate::mpris::MprisCommand::SetVolume(vol) => {
+                    self.player.set_volume(vol.clamp(0.0, 1.0) as f32);
+                }
+            }
+        }
+    }
+
+    fn current_mpris_position(&self) -> f64 {
+        self.mpris
+            .seek_hold
+            .map(|(target, _)| target)
+            .unwrap_or_else(|| self.player.position().max(0.0))
+    }
+
+    pub(crate) fn sync_mpris(&mut self) {
+        if self.mpris.service.is_none() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let snapshot = self.build_mpris_snapshot(now);
+        if should_publish_mpris(self.mpris.last_sent.as_ref(), &snapshot, now) {
+            self.mpris.last_sent = Some(snapshot.clone());
+            if let Some(service) = &self.mpris.service {
+                service.publish(snapshot);
+            }
+        }
+    }
+
+    fn resolve_mpris_position(
+        &mut self,
+        song_id: Option<&str>,
+        playback: crate::mpris::MprisPlayback,
+        now: std::time::Instant,
+    ) -> f64 {
+        let prev_id = self
+            .mpris
+            .last_sent
+            .as_ref()
+            .and_then(|s| s.track.as_ref())
+            .map(|t| t.id.as_str());
+        if song_id != prev_id {
+            self.mpris.seek_hold = None;
+        }
+        if playback == crate::mpris::MprisPlayback::Stopped && song_id.is_none() {
+            self.mpris.seek_hold = None;
+            return 0.0;
+        }
+        let actual = self.player.position().max(0.0);
+        if let Some((target, at)) = self.mpris.seek_hold {
+            if (actual - target).abs() <= 1.2 || at.elapsed() > Duration::from_secs(2) {
+                self.mpris.seek_hold = None;
+                return actual;
+            }
+            return target;
+        }
+        if let Some(prev) = &self.mpris.last_sent {
+            let same_track = prev.track.as_ref().map(|t| t.id.as_str()) == song_id;
+            if same_track && playback != crate::mpris::MprisPlayback::Stopped {
+                let expected = crate::mpris::estimated_position_secs(prev, now);
+                if (actual - expected).abs() > 1.5 {
+                    self.mpris.seek_seq = self.mpris.seek_seq.wrapping_add(1);
+                }
+            }
+        }
+        actual
+    }
+
+    fn build_mpris_snapshot(&mut self, now: std::time::Instant) -> crate::mpris::MprisSnapshot {
+        let has_track = self.current.is_some();
+        let playback = if !has_track || (!self.player.has_song() && self.play.want_now.is_none()) {
+            crate::mpris::MprisPlayback::Stopped
+        } else if self.playing() {
+            crate::mpris::MprisPlayback::Playing
+        } else {
+            crate::mpris::MprisPlayback::Paused
+        };
+        let clock_running = playback == crate::mpris::MprisPlayback::Playing
+            && self.player.has_song()
+            && !self.player.buffering();
+        let song_id = self.current.as_ref().map(|s| s.id.clone());
+        let position_secs = self.resolve_mpris_position(song_id.as_deref(), playback, now);
+        let player_dur = self.player.duration();
+        let track = self.current.as_ref().map(|s| {
+            let duration_secs = if player_dur.is_finite() && player_dur > 0.0 {
+                Some(player_dur)
+            } else {
+                s.duration.filter(|d| *d > 0).map(|d| d as f64)
+            };
+            crate::mpris::MprisTrack {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                artists: s
+                    .artists
+                    .iter()
+                    .map(|a| a.name.trim())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                album: s.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+                art_url: s.thumbnail.clone(),
+                duration_secs,
+            }
+        });
+        crate::mpris::MprisSnapshot {
+            playback,
+            clock_running,
+            track,
+            position_secs,
+            measured_at: now,
+            seek_seq: self.mpris.seek_seq,
+            loop_mode: if self.repeat {
+                crate::mpris::MprisLoop::Track
+            } else {
+                crate::mpris::MprisLoop::None
+            },
+            shuffle: self.shuffle,
+            volume: self.player.volume() as f64,
+            can_next: self.can_go_next(),
+            can_prev: has_track,
+            can_play: has_track,
+            can_pause: has_track && playback != crate::mpris::MprisPlayback::Stopped,
+            can_seek: has_track && self.player.has_song() && player_dur > 0.0,
+            can_control: !self.profiles.gate,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn should_publish_mpris(
+    last_sent: Option<&crate::mpris::MprisSnapshot>,
+    next: &crate::mpris::MprisSnapshot,
+    now: std::time::Instant,
+) -> bool {
+    let Some(prev) = last_sent else {
+        return true;
+    };
+    let same_fields = prev.playback == next.playback
+        && prev.clock_running == next.clock_running
+        && prev.track == next.track
+        && prev.seek_seq == next.seek_seq
+        && prev.loop_mode == next.loop_mode
+        && prev.shuffle == next.shuffle
+        && (prev.volume - next.volume).abs() <= 1e-4
+        && prev.can_next == next.can_next
+        && prev.can_prev == next.can_prev
+        && prev.can_play == next.can_play
+        && prev.can_pause == next.can_pause
+        && prev.can_seek == next.can_seek
+        && prev.can_control == next.can_control;
+    if !same_fields {
+        return true;
+    }
+    let predicted = crate::mpris::estimated_position_secs(prev, now);
+    (next.position_secs - predicted).abs() > 0.4
+        || (next.clock_running
+            && now.saturating_duration_since(prev.measured_at) >= Duration::from_secs(5))
 }
 
 

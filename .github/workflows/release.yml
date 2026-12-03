@@ -227,7 +227,7 @@ jobs:
           Terminal=false
           Type=Application
           Categories=AudioVideo;Audio;Music;Player;
-          StartupWMClass=mochy-native
+          StartupWMClass=mochy
           EOF
 
           tar -C dist -czf "dist/Mochy-${VERSION}-linux-x64.tar.gz" "Mochy-${VERSION}-linux-x64"

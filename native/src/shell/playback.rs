@@ -315,16 +315,71 @@ impl Shell {
         if self.steered().is_some() {
             return self.backend.link_remote_command("toggle", None);
         }
+        if self.playing() {
+            self.pause_playback();
+        } else {
+            self.resume_or_retry();
+        }
+    }
+
+    // starts playback without ever pausing it, for media keys and mpris, here or on the steered phone
+    pub fn resume_or_retry(&mut self) {
+        if let Some(playing) = self.steered().map(|r| r.playing) {
+            if !playing {
+                self.backend.link_remote_command("toggle", None);
+            }
+            return;
+        }
         if self.current.is_none() {
             return;
         }
-        // after a song failed nothing is loaded, so play tries it again
+        // after a song failed or stopped nothing is loaded, so play tries it again
         if !self.player.has_song() && self.play.want_now.is_none() {
             self.start_index(self.index, true);
             return;
         }
-        self.player.set_paused(!self.player.paused());
+        if self.player.paused() {
+            self.player.set_paused(false);
+            self.push_player_mirror(true);
+        }
+    }
+
+    // pauses without ever starting playback, for media keys and mpris, here or on the steered phone
+    pub fn pause_playback(&mut self) {
+        if let Some(playing) = self.steered().map(|r| r.playing) {
+            if playing {
+                self.backend.link_remote_command("toggle", None);
+            }
+            return;
+        }
+        if self.current.is_none() || self.player.paused() {
+            return;
+        }
+        self.player.set_paused(true);
         self.push_player_mirror(true);
+    }
+
+    // unloads the song but keeps the queue, so play starts it again from the top, and a steered phone only pauses
+    pub fn stop_playback(&mut self) {
+        if self.steered().is_some() {
+            return self.pause_playback();
+        }
+        if self.current.is_none() && !self.player.has_song() && self.play.want_now.is_none() {
+            return;
+        }
+        self.player.stop();
+        self.play.want_now = None;
+        self.play.want_next = None;
+        self.play.queued_id = None;
+        self.clear_mpris_seek_hold();
+        self.push_player_mirror(true);
+    }
+
+    // whether next has somewhere to go, a later song in the queue or radio filling in after the last one
+    #[cfg(target_os = "linux")]
+    pub fn can_go_next(&self) -> bool {
+        self.index + 1 < self.queue.len()
+            || (autoplay_enabled(&self.settings) && self.current.is_some())
     }
 
     pub fn next(&mut self) {
@@ -344,7 +399,7 @@ impl Shell {
             return self.backend.link_remote_command("previous", None);
         }
         if self.player.position() > RESTART_AFTER || self.index == 0 {
-            self.player.seek(0.0);
+            self.seek_here(0.0);
         } else {
             self.play_index(self.index - 1);
         }
@@ -376,7 +431,15 @@ impl Shell {
         if self.steered().is_some() {
             return self.backend.link_remote_command("seek", Some(to));
         }
-        self.player.seek(to);
+        self.seek_here(to);
+    }
+
+    // moves this computer's own player, kept inside the song, and tells mpris so its clock jumps too
+    pub(crate) fn seek_here(&mut self, to: f64) {
+        let dur = self.player.duration();
+        let target = if dur > 0.0 { to.clamp(0.0, dur) } else { to.max(0.0) };
+        self.player.seek(target);
+        self.note_mpris_seek(target);
     }
 
     // a click on a queue row plays that song, here or on the steered phone
@@ -539,7 +602,7 @@ impl Shell {
                 self.push_player_mirror(true);
                 self.toast("Sleep timer paused playback.".into());
             } else if self.repeat {
-                self.player.seek(0.0);
+                self.seek_here(0.0);
             } else if self.index + 1 < self.queue.len() {
                 self.next();
             } else if autoplay_enabled(&self.settings) {

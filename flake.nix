@@ -53,7 +53,7 @@
               "Music"
               "Player"
             ];
-            startupWMClass = "mochy-native";
+            startupWMClass = "mochy";
           };
         in
         pkgs.rustPlatform.buildRustPackage {
