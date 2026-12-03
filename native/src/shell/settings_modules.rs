@@ -38,7 +38,7 @@ pub(super) fn render<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     let mut page = col().w_full().child(page_title("Modules")).child(adder);
     let modules = shell.modules.list.clone();
     if modules.is_empty() {
-        return page.child(text("Modules add song sources, lyrics and song info from services you trust. Looks stay on the phone.", font(12.5, TEXT_TERTIARY).line_height(1.4)).margin(12.0, 0.0, 0.0, 8.0));
+        return page.child(text("beta unstable", font(12.5, TEXT_TERTIARY).line_height(1.4)).margin(12.0, 0.0, 0.0, 8.0));
     }
     page = page.child(section_title("Added"));
     let mut group = card_group();

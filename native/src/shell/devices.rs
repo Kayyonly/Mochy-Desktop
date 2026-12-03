@@ -129,7 +129,7 @@ fn render_main<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
         .radius(28.0)
         .bg(FIELD_BG)
         .child(hero_graphic)
-        .child(text("Enjoy seamless experience between devices", bold(16.5, TEXT).align(crate::gfx::Align::Center)));
+        .child(text("connect ur fon here (veri unstabel)", bold(16.5, TEXT).align(crate::gfx::Align::Center)));
 
     let mut list_section = col().w_full();
     if !devices.is_empty() {
@@ -202,7 +202,7 @@ fn render_main<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
                 );
             group = group.child(row_el);
         }
-        list_section = list_section.child(section_title("My devices")).child(group);
+        list_section = list_section.child(section_title("my cool device")).child(group);
     }
 
     let add_id = id("dev-open-add");

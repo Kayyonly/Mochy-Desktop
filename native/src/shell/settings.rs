@@ -511,7 +511,7 @@ fn render_equalizer<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<
     let preset_id = pref_str(&shell.settings, &["audioLab", "eq", "presetId"], "flat").to_string();
     let mut gains = eq_gains(&shell.settings);
 
-    let (master_row, flip_master) = toggle_row(ui, id("eq-master"), Some("volume"), "Enable Equalizer", enabled);
+    let (master_row, flip_master) = toggle_row(ui, id("eq-master"), Some("volume"), "Enable Equalizer (alpha, atp everything here is alpha)", enabled);
     if flip_master {
         set_pref(&mut shell.settings, &["audioLab", "eq", "enabled"], json!(!enabled));
         *dirty = true;
