@@ -222,7 +222,6 @@ impl Player {
         self.shared.crossfade_ms.load(Ordering::Acquire) as f32 / 1000.0
     }
 
-    #[cfg(target_os = "linux")]
     pub fn volume(&self) -> f32 {
         self.volume
     }

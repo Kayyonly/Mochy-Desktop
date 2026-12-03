@@ -1,7 +1,7 @@
 // the full player, a square cover (or a live animated one) melting into a flipped blurred reflection, a right edge dissolve into the warped wash, roomy lyrics with romanisation, shuffle and repeat, and controls that hide themselves
 
 use super::settings_prefs::{animations_enabled, element_blur_enabled, high_bloom_enabled, romanize_enabled};
-use super::{lyrics, queue, Shell};
+use super::{lyrics, queue, volume, Shell};
 use crate::gfx::{Backdrop, Color, Edge, Fill, ImageId, Layer, Mask, Rect, Scene, TextSystem};
 use crate::theme::{bold, font, TEXT};
 use crate::transport::{play_glyph, skip_glyph};
@@ -148,6 +148,9 @@ const TITLE_GLARE: f32 = 0.30;
 // seconds after leaving the player controls area while playing before the buttons tuck away and the seek bar settles down
 const CONTROLS_IDLE_SECS: f32 = 1.6;
 
+// the bottom right stack's room, tall enough for the sleep badge, the open volume pill and the three buttons under it
+const CORNER_HEIGHT: f32 = 360.0;
+
 // tells the event loop when the player controls should wake up to auto-hide
 pub(super) fn controls_hide_in(shell: &Shell, time: f32) -> Option<f32> {
     if !shell.playing()
@@ -198,7 +201,7 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     shell.fp_last_pointer = pointer;
     let hovering_player = pointer.is_some_and(|(x, y)| x < cw && y > h * 0.62);
     let hovering_corners = pointer.is_some_and(|(x, y)| {
-        (x > w - 220.0 && y > h - 176.0)
+        (x > w - 220.0 && y > h - 240.0)
             || (x > w - 160.0 && y < 100.0)
             || (x < 148.0 && y < 100.0)
     });
@@ -219,7 +222,7 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         if !anim { 0.0 } else if controls_wanted { 0.30 } else { 0.48 },
         if controls_wanted { Curve::Ios } else { Curve::FastOutSlowIn },
     );
-    let corner_wanted = controls_wanted || hovering_corners;
+    let corner_wanted = controls_wanted || hovering_corners || volume::is_open(shell);
     let corner_vis = ui.anim(
         id("fp-corners-vis"),
         if corner_wanted { 1.0 } else { 0.0 },
@@ -416,8 +419,10 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     } else {
         ui.render(scene, text_system, close.opacity(corner_alpha), Rect::new(24.0, 24.0, 36.0, 36.0));
     }
-    let corner = corner_buttons(shell, ui).opacity(corner_alpha);
-    ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 204.0, 196.0, 180.0));
+    // the speaker hides while a phone is steered, since its volume is this computer's and not the phone's
+    let speaker = shell.steered().is_none().then(|| volume::control(shell, ui, anim));
+    let corner = corner_buttons(shell, ui, speaker).opacity(corner_alpha);
+    ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 24.0 - CORNER_HEIGHT, 196.0, CORNER_HEIGHT));
 }
 
 // round button that stays readable over both bright covers and dark washes
@@ -570,8 +575,8 @@ fn round_button<'a>(ui: &mut Ui, me: Id, glyph: El<'a>, size: f32) -> El<'a> {
     row().id(me).size(size, size).radius(size * 0.5).center().no_shrink().bg(Color::WHITE.with_alpha(0.13 * lit)).scale(press).child(glyph)
 }
 
-// the more button above and the queue button below, in the bottom right corner
-fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui) -> El<'a> {
+// the volume on top, then the lyrics source and more buttons, and the queue button below, in the bottom right corner
+fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui, speaker: Option<El<'a>>) -> El<'a> {
     let more = id("fp-more");
     let queue = id("fp-queue");
     let source = id("fp-lyrics-src");
@@ -610,6 +615,9 @@ fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui) -> El<'a> {
                 .child(icon("clock", 13.0, Color::WHITE))
                 .child(text(badge, bold(12.0, Color::WHITE))),
         );
+    }
+    if let Some(speaker) = speaker {
+        buttons = buttons.child(speaker);
     }
     buttons
         .child(disc(ui, source, "lyrics", shell.lyrics_menu.is_some()))

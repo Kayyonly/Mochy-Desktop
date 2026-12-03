@@ -34,6 +34,7 @@ mod transition_picture;
 #[cfg(target_os = "linux")]
 mod tray_bridge;
 mod update;
+mod volume;
 mod window_controls;
 pub use window_controls::WindowRequest;
 
@@ -180,6 +181,8 @@ pub struct Shell {
     // the full player's controls hide after a while of no movement during playback and come back on hover or move
     pub(crate) fp_last_pointer: Option<(f32, f32)>,
     pub(crate) fp_controls_at: f32,
+    // the full player's volume speaker and whether it's open into a slider
+    volume: volume::VolumeUi,
     // decoded covers waiting to upload to the gpu, dripped a few per frame so bursts never hitch
     pending_images: VecDeque<(String, Option<Pixels>)>,
     // shared settings, storage stats, mochy link state, and remote popover
@@ -340,6 +343,7 @@ impl Shell {
             wake,
             fp_last_pointer: None,
             fp_controls_at: 0.0,
+            volume: volume::VolumeUi::default(),
             pending_images: VecDeque::new(),
             settings: AppSettings::default(),
             storage: StorageStats::default(),
@@ -412,6 +416,7 @@ impl Shell {
     pub(crate) fn apply_settings(&mut self) {
         self.player.set_eq(settings_prefs::build_eq_settings(&self.settings));
         self.player.set_crossfade(settings_prefs::crossfade_secs(&self.settings));
+        self.restore_volume();
     }
 
     pub(crate) fn current_liked(&self) -> bool {
@@ -946,6 +951,9 @@ impl Shell {
             }
             if let Some(left) = player::controls_hide_in(self, time) {
                 push(Duration::from_secs_f32(left.max(0.05)));
+            }
+            if let Some(left) = volume::fold_in(self, time) {
+                push(Duration::from_secs_f32(left));
             }
         }
         if !self.full_open && self.tab == Tab::Home && self.route.is_none() {

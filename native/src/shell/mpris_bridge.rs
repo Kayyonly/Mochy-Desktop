@@ -71,7 +71,10 @@ impl Shell {
                     self.set_shuffle(on);
                     self.push_player_mirror(true);
                 }
-                MprisCommand::SetVolume(vol) => self.player.set_volume(vol.clamp(0.0, 1.0) as f32),
+                MprisCommand::SetVolume(vol) => {
+                    self.player.set_volume(vol.clamp(0.0, 1.0) as f32);
+                    self.save_volume();
+                }
             }
         }
     }
