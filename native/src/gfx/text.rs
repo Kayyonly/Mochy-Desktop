@@ -370,6 +370,19 @@ impl TextSystem {
         self.min_widths.clear();
         self.min_widths.shrink_to_fit();
         self.swash = SwashCache::new();
+        self.release_loaded_fonts();
+    }
+
+    // cosmic-text keeps every font it opened while hunting for a missing glyph, sometimes all of them, so start it over on the same font list
+    fn release_loaded_fonts(&mut self) {
+        let fonts = std::mem::replace(&mut self.fonts, FontSystem::new_with_locale_and_db(String::new(), fontdb::Database::new()));
+        let (locale, mut db) = fonts.into_locale_and_db();
+        let mapped: Vec<fontdb::ID> = db.faces().filter(|f| matches!(f.source, fontdb::Source::SharedFile(..))).map(|f| f.id).collect();
+        // the ids stay the same, so glyphs already in the atlas and cached layouts still point at the right fonts
+        for id in mapped {
+            db.make_face_data_unshared(id);
+        }
+        self.fonts = FontSystem::new_with_locale_and_db(locale, db);
     }
 
     // drops all cached shapes and rasterizer buffers while hidden so text memory stays tiny
