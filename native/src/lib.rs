@@ -570,6 +570,13 @@ impl Running {
     }
 
     fn frame(&mut self) {
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| self.frame_inner());
+        #[cfg(not(target_os = "macos"))]
+        self.frame_inner();
+    }
+
+    fn frame_inner(&mut self) {
         if self.surface.is_none() {
             return;
         }
@@ -612,6 +619,7 @@ impl Running {
         self.renderer.render(&self.gpu, &mut self.scene, &mut self.text, size.width, size.height, target);
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         self.shell.end_frame(&mut self.renderer);
         self.shell.maximized = self.window.is_maximized();
         self.shell.fullscreen = self.window.fullscreen().is_some();
@@ -986,24 +994,30 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         let (start, mut cpu, mut ui_s, mut ren_s) = (Instant::now(), 0.0, 0.0, 0.0);
         let (mut plan_us, mut encode_us, mut submit_us) = (0u64, 0u64, 0u64);
         for i in 0..n {
-            let frame = Instant::now();
-            let t = time + i as f32 / 60.0;
-            shell.pump(&gpu, &mut renderer);
-            scene.begin(w, h, scale);
-            ui.begin(t, 1.0 / 60.0);
-            shell.frame(&mut ui, &mut scene, &mut text, t);
-            ui.end();
-            let mid = Instant::now();
-            renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format)));
-            shell.end_frame(&mut renderer);
-            let done = Instant::now();
-            ui_s += (mid - frame).as_secs_f64();
-            ren_s += (done - mid).as_secs_f64();
-            cpu += (done - frame).as_secs_f64();
-            plan_us += renderer.last_stats.plan_us;
-            encode_us += renderer.last_stats.encode_us;
-            submit_us += renderer.last_stats.submit_us;
-            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            let mut step = || {
+                let frame = Instant::now();
+                let t = time + i as f32 / 60.0;
+                shell.pump(&gpu, &mut renderer);
+                scene.begin(w, h, scale);
+                ui.begin(t, 1.0 / 60.0);
+                shell.frame(&mut ui, &mut scene, &mut text, t);
+                ui.end();
+                let mid = Instant::now();
+                renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format)));
+                shell.end_frame(&mut renderer);
+                let done = Instant::now();
+                ui_s += (mid - frame).as_secs_f64();
+                ren_s += (done - mid).as_secs_f64();
+                cpu += (done - frame).as_secs_f64();
+                plan_us += renderer.last_stats.plan_us;
+                encode_us += renderer.last_stats.encode_us;
+                submit_us += renderer.last_stats.submit_us;
+                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            };
+            #[cfg(target_os = "macos")]
+            objc2::rc::autoreleasepool(|_| step());
+            #[cfg(not(target_os = "macos"))]
+            step();
         }
         let per = |secs: f64| secs * 1000.0 / n.max(1) as f64;
         let (total, cpu) = (per(start.elapsed().as_secs_f64()), per(cpu));

@@ -198,6 +198,7 @@ pub struct Renderer {
     present: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     passes: Vec<Pass>,
     draws: Vec<Draw>,
+    split_passes: bool,
     pub last_stats: RenderStats,
     pub blur_quality: blur::BlurQuality,
 }
@@ -208,6 +209,8 @@ impl Renderer {
         let glyph_mask = owned_texture(gpu, &pipes, text.mask_size(), text.mask_size(), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST);
         let glyph_color = owned_texture(gpu, &pipes, text.color_size(), text.color_size(), LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
         let blank = owned_texture(gpu, &pipes, 1, 1, LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
+        // metal creates a new command buffer per render pass in wgpu, and queuing many uncommitted buffers leaks driver memory on amd gpus
+        let split_passes = gpu.adapter.get_info().backend == wgpu::Backend::Metal;
         Self {
             arena: Arena::new(gpu),
             pipes,
@@ -225,6 +228,7 @@ impl Renderer {
             present: None,
             passes: Vec::new(),
             draws: Vec::new(),
+            split_passes,
             last_stats: RenderStats::default(),
             blur_quality: blur::BlurQuality::default(),
         }
@@ -291,8 +295,21 @@ impl Renderer {
         Ok(shader)
     }
 
-    // draws the scene into the frame's own picture, then into the window when one is given
+    // draws the scene into the frame picture, then into the window when one is given
     pub fn render(
+        &mut self,
+        gpu: &Gpu,
+        scene: &mut Scene,
+        text: &mut TextSystem,
+        width: u32,
+        height: u32,
+        present: Option<(&wgpu::TextureView, wgpu::TextureFormat)>,
+    ) {
+        // drain metal autoreleased command encoders every frame on macos so driver resource managers never accumulate
+        with_metal_pool(|| self.render_inner(gpu, scene, text, width, height, present));
+    }
+
+    fn render_inner(
         &mut self,
         gpu: &Gpu,
         scene: &mut Scene,
@@ -312,14 +329,34 @@ impl Renderer {
         self.prepare_runtime_binds(gpu);
         let t1 = std::time::Instant::now();
 
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        let render_passes = self.encode(gpu, &mut encoder);
-        if let (Some((view, format)), Some(params)) = (present, present_params) {
-            self.encode_present(gpu, &mut encoder, view, format, params);
-        }
-        let t2 = std::time::Instant::now();
-        gpu.queue.submit([encoder.finish()]);
-        let t3 = std::time::Instant::now();
+        let (render_passes, encode_us, submit_us) = if self.split_passes {
+            let (count, enc_us, sub_us) = self.encode_and_submit_split(gpu);
+            let mut sub_us = sub_us;
+            let mut enc_us = enc_us;
+            if let (Some((view, format)), Some(params)) = (present, present_params) {
+                if self.present.as_ref().is_none_or(|(f, _)| *f != format) {
+                    self.present = Some((format, self.pipes.present_pipeline(gpu, format)));
+                }
+                let te = std::time::Instant::now();
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("present") });
+                self.encode_present(gpu, &mut encoder, view, format, params);
+                let ts = std::time::Instant::now();
+                gpu.queue.submit([encoder.finish()]);
+                enc_us += (ts - te).as_micros() as u64;
+                sub_us += ts.elapsed().as_micros() as u64;
+            }
+            (count, enc_us, sub_us)
+        } else {
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+            let render_passes = self.encode(gpu, &mut encoder);
+            if let (Some((view, format)), Some(params)) = (present, present_params) {
+                self.encode_present(gpu, &mut encoder, view, format, params);
+            }
+            let t2 = std::time::Instant::now();
+            gpu.queue.submit([encoder.finish()]);
+            let t3 = std::time::Instant::now();
+            (render_passes, (t2 - t1).as_micros() as u64, (t3 - t2).as_micros() as u64)
+        };
         self.last_stats = RenderStats {
             passes: self.passes.len(),
             render_passes,
@@ -330,8 +367,8 @@ impl Renderer {
             fills: scene.fills.len(),
             pool_items: self.pool.items.len(),
             plan_us: (t1 - t0).as_micros() as u64,
-            encode_us: (t2 - t1).as_micros() as u64,
-            submit_us: (t3 - t2).as_micros() as u64,
+            encode_us,
+            submit_us,
         };
         self.pool.end_frame();
         text.end_frame();
@@ -903,7 +940,35 @@ impl Renderer {
 
     fn encode(&self, _gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) -> usize {
         let Some(params_bind) = &self.arena.bind else { return 0 };
+        let groups = self.order();
+        let group_count = groups.len();
+        for group in &groups {
+            self.encode_group(encoder, params_bind, group);
+        }
+        group_count
+    }
 
+    // submits each metal render pass right after encoding so uncommitted command buffers never pile up in the driver
+    fn encode_and_submit_split(&self, gpu: &Gpu) -> (usize, u64, u64) {
+        let Some(params_bind) = &self.arena.bind else { return (0, 0, 0) };
+        let groups = self.order();
+        let group_count = groups.len();
+        let (mut enc_us, mut sub_us) = (0u64, 0u64);
+        for group in &groups {
+            with_metal_pool(|| {
+                let te = std::time::Instant::now();
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                self.encode_group(&mut encoder, params_bind, group);
+                let ts = std::time::Instant::now();
+                gpu.queue.submit([encoder.finish()]);
+                enc_us += (ts - te).as_micros() as u64;
+                sub_us += ts.elapsed().as_micros() as u64;
+            });
+        }
+        (group_count, enc_us, sub_us)
+    }
+
+    fn encode_group(&self, encoder: &mut wgpu::CommandEncoder, params_bind: &wgpu::BindGroup, group: &[usize]) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum ActivePipe {
             Quad,
@@ -911,75 +976,70 @@ impl Renderer {
             Runtime(usize, bool),
         }
 
-        let groups = self.order();
-        let group_count = groups.len();
-        for group in groups {
-            let pass = &self.passes[group[0]];
-            let load = match pass.clear {
-                Some(c) => wgpu::LoadOp::Clear(c),
-                None => wgpu::LoadOp::Load,
-            };
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self.view_of(pass.target),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut active_pipe: Option<ActivePipe> = None;
-            let mut vb_bound = false;
-            for index in group.iter().flat_map(|&p| self.passes[p].draws.clone()) {
-                match &self.draws[index] {
-                    Draw::Quads { view, tex, range } => {
-                        let Some(quads) = &self.quad_buffer else { continue };
-                        if active_pipe != Some(ActivePipe::Quad) {
-                            rp.set_pipeline(&self.pipes.quad);
-                            active_pipe = Some(ActivePipe::Quad);
-                        }
-                        if !vb_bound {
-                            rp.set_vertex_buffer(0, quads.slice(..));
-                            vb_bound = true;
-                        }
-                        rp.set_bind_group(0, params_bind, &[*view]);
-                        rp.set_bind_group(1, self.bind_of(*tex), &[]);
-                        rp.draw(0..4, range.clone());
+        let pass = &self.passes[group[0]];
+        let load = match pass.clear {
+            Some(c) => wgpu::LoadOp::Clear(c),
+            None => wgpu::LoadOp::Load,
+        };
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: self.view_of(pass.target),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let mut active_pipe: Option<ActivePipe> = None;
+        let mut vb_bound = false;
+        for index in group.iter().flat_map(|&p| self.passes[p].draws.clone()) {
+            match &self.draws[index] {
+                Draw::Quads { view, tex, range } => {
+                    let Some(quads) = &self.quad_buffer else { continue };
+                    if active_pipe != Some(ActivePipe::Quad) {
+                        rp.set_pipeline(&self.pipes.quad);
+                        active_pipe = Some(ActivePipe::Quad);
                     }
-                    Draw::Fx { pipe, params, src } => {
-                        if active_pipe != Some(ActivePipe::Fx(*pipe)) {
-                            let pipeline = match pipe {
-                                Fx::Down => &self.pipes.down,
-                                Fx::Gauss => &self.pipes.gauss,
-                                Fx::Variable => &self.pipes.variable,
-                                Fx::Composite => &self.pipes.composite,
-                                Fx::CompositeAdd => &self.pipes.composite_add,
-                            };
-                            rp.set_pipeline(pipeline);
-                            active_pipe = Some(ActivePipe::Fx(*pipe));
-                        }
-                        rp.set_bind_group(0, params_bind, &[*params]);
-                        rp.set_bind_group(1, self.bind_of(*src), &[]);
-                        rp.draw(0..4, 0..1);
+                    if !vb_bound {
+                        rp.set_vertex_buffer(0, quads.slice(..));
+                        vb_bound = true;
                     }
-                    Draw::Runtime { shader, params, inputs, paint } => {
-                        let (Some((_, bind)), Some(inputs_bind)) = (self.runtime_binds.get(&shader.id), self.input_binds.get(inputs)) else { continue };
-                        if active_pipe != Some(ActivePipe::Runtime(shader.id, *paint)) {
-                            rp.set_pipeline(if *paint { &shader.paint } else { &shader.effect });
-                            active_pipe = Some(ActivePipe::Runtime(shader.id, *paint));
-                        }
-                        rp.set_bind_group(0, bind, &[*params]);
-                        rp.set_bind_group(1, inputs_bind, &[]);
-                        rp.draw(0..4, 0..1);
+                    rp.set_bind_group(0, params_bind, &[*view]);
+                    rp.set_bind_group(1, self.bind_of(*tex), &[]);
+                    rp.draw(0..4, range.clone());
+                }
+                Draw::Fx { pipe, params, src } => {
+                    if active_pipe != Some(ActivePipe::Fx(*pipe)) {
+                        let pipeline = match pipe {
+                            Fx::Down => &self.pipes.down,
+                            Fx::Gauss => &self.pipes.gauss,
+                            Fx::Variable => &self.pipes.variable,
+                            Fx::Composite => &self.pipes.composite,
+                            Fx::CompositeAdd => &self.pipes.composite_add,
+                        };
+                        rp.set_pipeline(pipeline);
+                        active_pipe = Some(ActivePipe::Fx(*pipe));
                     }
+                    rp.set_bind_group(0, params_bind, &[*params]);
+                    rp.set_bind_group(1, self.bind_of(*src), &[]);
+                    rp.draw(0..4, 0..1);
+                }
+                Draw::Runtime { shader, params, inputs, paint } => {
+                    let (Some((_, bind)), Some(inputs_bind)) = (self.runtime_binds.get(&shader.id), self.input_binds.get(inputs)) else { continue };
+                    if active_pipe != Some(ActivePipe::Runtime(shader.id, *paint)) {
+                        rp.set_pipeline(if *paint { &shader.paint } else { &shader.effect });
+                        active_pipe = Some(ActivePipe::Runtime(shader.id, *paint));
+                    }
+                    rp.set_bind_group(0, bind, &[*params]);
+                    rp.set_bind_group(1, inputs_bind, &[]);
+                    rp.draw(0..4, 0..1);
                 }
             }
         }
-        group_count
     }
 
     // what each pass draws into and reads, handed to the scheduler so independent work can move and frame passes can merge
@@ -1129,6 +1189,16 @@ fn owned_texture(gpu: &Gpu, pipes: &Pipelines, width: u32, height: u32, format: 
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind = texture_bind(gpu, &pipes.texture_layout, &pipes.linear, &view);
     OwnedTex { view, bind, width, height, texture }
+}
+
+#[cfg(target_os = "macos")]
+fn with_metal_pool<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_metal_pool<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 #[allow(clippy::too_many_arguments)]
