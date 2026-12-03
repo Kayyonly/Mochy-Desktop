@@ -648,7 +648,7 @@ pub async fn simpmusic_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<
         if json.get("type").str() != Some("success") {
             return None;
         }
-        let mut tracks = json.get("data").array();
+        let mut tracks: Vec<&Json> = json.get("data").array().iter().collect();
         if query.duration > 0 {
             tracks.retain(|t| {
                 (t.get("durationSeconds").int().unwrap_or(0) - query.duration).abs() <= 10

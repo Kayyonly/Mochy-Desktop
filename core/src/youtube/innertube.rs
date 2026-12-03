@@ -235,10 +235,10 @@ impl InnerTube {
                 &[],
             )
             .await?;
-        let groups: Vec<Json> = response
+        let groups: Vec<&Json> = response
             .get("contents")
             .array()
-            .into_iter()
+            .iter()
             .map(|g| g.get("searchSuggestionsSectionRenderer").get("contents"))
             .collect();
         let mut seen_q: HashSet<String> = HashSet::new();
@@ -1258,10 +1258,10 @@ impl InnerTube {
             .get("loudnessDb")
             .double();
 
-        let mut audio: Vec<Json> = streaming
+        let mut audio: Vec<&Json> = streaming
             .get("adaptiveFormats")
             .array()
-            .into_iter()
+            .iter()
             .filter(|f| {
                 let mime = f.get("mimeType").string().unwrap_or_default();
                 (mime.starts_with("audio/mp4") || mime.starts_with("audio/webm"))
@@ -1281,32 +1281,35 @@ impl InnerTube {
         });
 
         let tier = quality.unwrap_or(if prefer_high_quality { "high" } else { "low" });
-        let format = match tier {
+        let format: &Json = match tier {
             "low" => audio
                 .iter()
+                .copied()
                 .filter(|f| f.get("mimeType").string().unwrap_or_default().starts_with("audio/mp4"))
                 .min_by_key(|f| f.get("bitrate").int().unwrap_or(i64::MAX))
-                .or_else(|| audio.first()),
+                .or_else(|| audio.first().copied()),
             "medium" => {
                 let mp4s: Vec<&Json> = audio
                     .iter()
+                    .copied()
                     .filter(|f| f.get("mimeType").string().unwrap_or_default().starts_with("audio/mp4"))
                     .collect();
                 mp4s.iter()
                     .rev()
-                    .find(|f| f.get("bitrate").int().unwrap_or(0) <= 145_000)
                     .copied()
+                    .find(|f| f.get("bitrate").int().unwrap_or(0) <= 145_000)
                     .or_else(|| mp4s.first().copied())
-                    .or_else(|| audio.first())
+                    .or_else(|| audio.first().copied())
             }
             _ => {
                 if prefer_high_quality || tier == "high" || tier == "auto" {
-                    audio.last()
+                    audio.last().copied()
                 } else {
                     audio
                         .iter()
+                        .copied()
                         .find(|f| f.get("mimeType").string().unwrap_or_default().starts_with("audio/mp4"))
-                        .or_else(|| audio.first())
+                        .or_else(|| audio.first().copied())
                 }
             }
         }?;
@@ -1434,8 +1437,8 @@ impl InnerTube {
         max_height: u32,
     ) -> Option<VideoStreamInfo> {
         let formats = response.get("streamingData").get("adaptiveFormats").array();
-        let mut h264: Vec<(u32, u32, Json)> = formats
-            .into_iter()
+        let mut h264: Vec<(u32, u32, &Json)> = formats
+            .iter()
             .filter_map(|f| {
                 let mime = f.get("mimeType").string()?;
                 if !mime.starts_with("video/mp4") || !mime.contains("avc1") {
@@ -1696,13 +1699,12 @@ impl InnerTube {
     }
 
     fn top_result_with_pop(card: &Json) -> Option<(YTItem, u64)> {
-        let title_ep = card
-            .get("title")
-            .runs()
+        let title_runs = card.get("title").runs();
+        let endpoint = title_runs
             .first()
-            .map(|r| r.endpoint.clone())
-            .filter(|e| e.exists());
-        let endpoint = title_ep.unwrap_or_else(|| card.get("onTap"));
+            .map(|r| r.endpoint)
+            .filter(|e| e.exists())
+            .unwrap_or_else(|| card.get("onTap"));
         let title = card.get("title").text().unwrap_or_default();
         let subtitle = card.get("subtitle").runs();
         let thumbnail = card.get("thumbnail").thumbnail_url();

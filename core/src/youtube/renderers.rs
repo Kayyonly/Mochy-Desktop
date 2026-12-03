@@ -5,12 +5,12 @@ use crate::youtube::models::{
 use crate::youtube::search::{is_meta_token, parse_popularity};
 
 #[derive(Clone, Debug)]
-pub struct Run {
+pub struct Run<'a> {
     pub text: String,
-    pub endpoint: Json,
+    pub endpoint: &'a Json,
 }
 
-impl Run {
+impl<'a> Run<'a> {
     pub fn browse_id(&self) -> Option<String> {
         self.endpoint
             .get("browseEndpoint")
@@ -45,10 +45,10 @@ impl Run {
 }
 
 impl Json {
-    pub fn runs(&self) -> Vec<Run> {
+    pub fn runs(&self) -> Vec<Run<'_>> {
         self.get("runs")
             .array()
-            .into_iter()
+            .iter()
             .filter_map(|run| {
                 run.get("text").string().map(|text| Run {
                     text,
@@ -89,7 +89,7 @@ impl Json {
         let list = if self.get("continuations").exists() {
             self.get("continuations")
         } else {
-            self.clone()
+            self
         };
         list.first()
             .get("nextContinuationData")
@@ -129,7 +129,7 @@ impl Json {
         })
     }
 
-    pub fn play_button_endpoint(&self) -> Json {
+    pub fn play_button_endpoint(&self) -> &Json {
         let play = self
             .get("musicItemThumbnailOverlayRenderer")
             .get("content")
@@ -143,8 +143,8 @@ impl Json {
     }
 }
 
-pub fn split_by_separator(runs: &[Run]) -> Vec<Vec<Run>> {
-    let mut parts: Vec<Vec<Run>> = vec![Vec::new()];
+pub fn split_by_separator<'a>(runs: &[Run<'a>]) -> Vec<Vec<Run<'a>>> {
+    let mut parts: Vec<Vec<Run<'a>>> = vec![Vec::new()];
     for run in runs {
         if run.text == " • " {
             parts.push(Vec::new());
@@ -155,7 +155,7 @@ pub fn split_by_separator(runs: &[Run]) -> Vec<Vec<Run>> {
     parts.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
-pub fn names_only(runs: &[Run]) -> Vec<Run> {
+pub fn names_only<'a>(runs: &[Run<'a>]) -> Vec<Run<'a>> {
     runs.iter()
         .enumerate()
         .filter(|(idx, _)| idx % 2 == 0)
@@ -163,7 +163,7 @@ pub fn names_only(runs: &[Run]) -> Vec<Run> {
         .collect()
 }
 
-pub fn as_artists(runs: &[Run]) -> Vec<ArtistRef> {
+pub fn as_artists(runs: &[Run<'_>]) -> Vec<ArtistRef> {
     runs.iter()
         .map(|r| ArtistRef {
             name: r.text.clone(),
@@ -352,10 +352,10 @@ pub fn list_item_with_artist(
     album: Option<&AlbumItem>,
     fallback_artist: Option<&ArtistRef>,
 ) -> Option<YTItem> {
-    let columns: Vec<Json> = renderer
+    let columns: Vec<&Json> = renderer
         .get("flexColumns")
         .array()
-        .into_iter()
+        .iter()
         .map(|c| c.get("musicResponsiveListItemFlexColumnRenderer").get("text"))
         .collect();
     let title_run = columns.first()?.runs().into_iter().next()?;
