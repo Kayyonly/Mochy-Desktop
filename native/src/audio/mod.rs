@@ -111,8 +111,6 @@ pub struct Player {
     volume: f32,
     eq: eq::EqSettings,
     device_checked: Instant,
-    // Selected audio output device name (empty means use system default)
-    audio_device: String,
 }
 
 impl Default for Player {
@@ -132,7 +130,6 @@ impl Player {
             volume: 1.0,
             eq: eq::EqSettings::default(),
             device_checked: Instant::now(),
-            audio_device: String::new(),
         }
     }
 
@@ -287,8 +284,7 @@ impl Player {
             return false;
         }
         let lost = self.shared.lost.load(Ordering::Acquire);
-        // Only check for device changes if using the default device (not a specific one)
-        let moved = !lost && self.audio_device.is_empty() && self.device_checked.elapsed() >= DEVICE_CHECK && {
+        let moved = !lost && self.device_checked.elapsed() >= DEVICE_CHECK && {
             self.device_checked = Instant::now();
             let now = output::default_device();
             now.is_some() && self.output.as_ref().and_then(|o| o.device.clone()) != now
@@ -326,16 +322,6 @@ impl Player {
         }
     }
 
-    // Set the audio output device by name
-    pub fn set_audio_device(&mut self, device_name: String) {
-        self.audio_device = device_name;
-    }
-
-    // Get the current audio device name
-    pub fn audio_device(&self) -> &str {
-        &self.audio_device
-    }
-
     // the speaker and the decoder thread start with the first song, not with the app
     fn ensure_output(&mut self) -> Result<(), String> {
         if self.output.is_some() {
@@ -344,8 +330,7 @@ impl Player {
         let (send, receive) = mpsc::channel();
         let shared = self.shared.clone();
         let mut producer = None;
-        let device_name = if self.audio_device.is_empty() { None } else { Some(self.audio_device.clone()) };
-        let output = output::open_with_device(shared.clone(), device_name, |rate, channels| {
+        let output = output::open(shared.clone(), |rate, channels| {
             let capacity = ((rate as f32 * RING_SECONDS) as usize * channels).max(4096);
             let (p, c) = rtrb::RingBuffer::new(capacity);
             producer = Some(p);
