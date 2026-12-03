@@ -26,6 +26,9 @@ pub enum WindowRequest {
     Close,
 }
 
+// where the pill ends at the top, so the queue pane's header can sit just below it
+pub(crate) const BOTTOM: f32 = TOP + CAPSULE_H;
+
 fn shown(shell: &Shell) -> bool {
     !shell.mac && !cfg!(target_os = "android")
 }

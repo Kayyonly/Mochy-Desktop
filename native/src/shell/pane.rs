@@ -26,7 +26,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let tab = shell.shown_pane;
     let header = row()
         .justify_between()
-        .pad(if shell.mac || cfg!(target_os = "android") { 16.0 } else { 56.0 }, 14.0, 10.0, 14.0)
+        .pad(header_top(shell.mac), 14.0, 10.0, 14.0)
         .child(
             row()
                 .gap(3.0)
@@ -202,4 +202,20 @@ fn queue<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
         list = list.child(r.offset(0.0, shift));
     }
     list
+}
+
+// windows and linux place their window controls in the top-right corner, so keep the pane header below them
+fn header_top(mac: bool) -> f32 {
+    if mac || cfg!(target_os = "android") { 16.0 } else { super::window_controls::BOTTOM + 8.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_mac_pane_header_clears_window_controls() {
+        assert_eq!(header_top(true), 16.0);
+        assert!(header_top(false) > super::super::window_controls::BOTTOM);
+    }
 }
