@@ -401,6 +401,14 @@ impl Shell {
         self.current.is_some() && !self.player.paused() && (self.player.has_song() || self.play.want_now.is_some())
     }
 
+    // a song picked here is still on its way, and never after a stop or while a phone is steered, or the pill would redraw every frame forever
+    pub(crate) fn buffering(&self) -> bool {
+        if self.current.is_none() || self.steered().is_some() || self.player.error().is_some() {
+            return false;
+        }
+        self.player.buffering() || (!self.player.has_song() && self.play.want_now.is_some())
+    }
+
     // the phone this computer steers, while the player shows it
     pub(crate) fn steered(&self) -> Option<&RemoteView> {
         self.steer.as_ref()?;

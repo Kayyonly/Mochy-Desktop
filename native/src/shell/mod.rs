@@ -921,8 +921,7 @@ impl Shell {
         if self.onboarding.active() || !self.pending_images.is_empty() || self.full_progress.is_some() || closing_page {
             return Some(Duration::ZERO);
         }
-        let buffering = self.current.is_some() && (self.player.buffering() || !self.player.has_song()) && self.player.error().is_none();
-        if buffering {
+        if self.buffering() {
             return Some(Duration::ZERO);
         }
         let synced_lyrics = matches!(&self.lyrics, LyricsState::Found(f) if f.is_synced);

@@ -21,7 +21,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         None => row().size(30.0, 30.0).radius(9.0).center().no_shrink().bg(SURFACE).child(icon("music", 15.0, TEXT_SECONDARY)),
     };
     // while the song is still arriving the cover dims and breathes instead of showing a spinner
-    let buffering = song.is_some() && (shell.player.buffering() || !shell.player.has_song()) && shell.player.error().is_none();
+    let buffering = shell.buffering();
     let breath = ui.flag(id("pill-buffering"), buffering, 0.3);
     let pulse = 0.5 + 0.5 * (ui.time() * 4.0).sin();
     let art = div()
