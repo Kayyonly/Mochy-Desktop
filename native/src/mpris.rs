@@ -512,12 +512,7 @@ async fn build_connection(
     root: RootInterface,
     player: PlayerInterface,
 ) -> zbus::Result<zbus::Connection> {
-    zbus::conn::Builder::session()
-        .name(name)
-        .serve_at(MPRIS_OBJECT_PATH, root)
-        .serve_at(MPRIS_OBJECT_PATH, player)
-        .build()
-        .await
+    zbus::conn::Builder::session()?.name(name)?.serve_at(MPRIS_OBJECT_PATH, root)?.serve_at(MPRIS_OBJECT_PATH, player)?.build().await
 }
 
 async fn emit_changes(

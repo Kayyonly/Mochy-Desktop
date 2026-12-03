@@ -1111,7 +1111,6 @@ fn os_trim_memory() {
 #[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 fn os_trim_memory() {}
 
-// switches the window into real os fullscreen (native space on mac, borderless monitor fill on windows and linux)
 // wayland has an xdg toplevel behind every window, x11 never does
 #[cfg(target_os = "linux")]
 fn is_wayland(window: &Window) -> bool {
@@ -1148,6 +1147,7 @@ fn window_attributes() -> WindowAttributes {
     attrs
 }
 
+// switches the window into real os fullscreen (native space on mac, borderless monitor fill on windows and linux)
 fn toggle_fullscreen(window: &Window) {
     if window.fullscreen().is_some() {
         window.set_fullscreen(None);
