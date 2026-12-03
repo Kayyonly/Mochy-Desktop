@@ -22,6 +22,7 @@ mod settings_modules;
 mod settings_prefs;
 mod playlist_form;
 mod sheet;
+mod song_details;
 mod rail;
 mod toast;
 mod transition_picture;
@@ -117,6 +118,11 @@ pub struct Shell {
     pub queue_open: bool,
     // the sheet every menu opens in, what it's about and where it opened from
     pub sheet: sheet::SheetState,
+    // cached song about data for the shared song details menu pages
+    pub song_about: song_details::SongAboutCache,
+    // container and provider metadata for the playing audio stream and the prefetched next one
+    pub stream_meta: Option<crate::backend::StreamMeta>,
+    pub queued_stream_meta: Option<crate::backend::StreamMeta>,
     // the phone's sheet for making a playlist or changing one of yours
     pub playlist_form: playlist_form::PlaylistForm,
     // the playhead the lyrics follow, smoothed onto the frame clock, and when it was last worked out
@@ -274,6 +280,9 @@ impl Shell {
             full_open: false,
             queue_open: false,
             sheet: sheet::SheetState::default(),
+            song_about: song_details::SongAboutCache::default(),
+            stream_meta: None,
+            queued_stream_meta: None,
             playlist_form: playlist_form::PlaylistForm::default(),
             clock: 0.0,
             clock_at: 0.0,
@@ -637,6 +646,7 @@ impl Shell {
                     }
                 }
             }
+            Reply::SongAbout { song_id, about } => self.song_about.accept(&song_id, about),
             gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => self.deferred.push(gpu),
         }
     }

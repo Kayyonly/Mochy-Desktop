@@ -8,5 +8,6 @@ pub mod lyrics;
 pub mod modules;
 pub mod palette;
 pub mod profiles;
+pub mod song_about;
 pub mod updater;
 pub mod youtube;

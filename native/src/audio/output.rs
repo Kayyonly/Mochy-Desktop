@@ -16,6 +16,7 @@ pub(crate) struct Output {
     pub channels: usize,
     // which device this plays on, so a change of default output can be followed
     pub device: Option<cpal::DeviceId>,
+    pub device_name: Option<String>,
 }
 
 // the system's current default output, to compare against the one in use
@@ -99,5 +100,6 @@ pub(crate) fn open(shared: Arc<Shared>, make_ring: impl FnOnce(u32, usize) -> Co
         .build_output_stream::<f32, _, _>(supported.config(), callback, errors, None)
         .map_err(|_| "Couldn't open the sound output. Check your speakers or headphones.".to_string())?;
     stream.play().map_err(|_| "Couldn't start the sound output. Check your speakers or headphones.".to_string())?;
-    Ok(Output { _stream: stream, rate, channels, device: device.id().ok() })
+    let device_name = device.description().ok().map(|d| d.name().to_string());
+    Ok(Output { _stream: stream, rate, channels, device: device.id().ok(), device_name })
 }

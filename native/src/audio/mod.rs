@@ -18,6 +18,29 @@ const RING_SECONDS: f32 = 0.5;
 // how often the default output is checked, so plugging in headphones moves the sound over
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
 
+// what the symphonia decoder opened, written once per track for the stream info sheet
+#[derive(Clone, Debug, Default)]
+pub struct DecodedMeta {
+    pub codec: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<usize>,
+    pub bit_depth: Option<u32>,
+    pub resampled_from: Option<u32>,
+    pub resampled_to: Option<u32>,
+}
+
+// snapshot of the active decoder, resampler, dsp and speaker output for stream info
+#[derive(Clone, Debug)]
+pub struct AudioStats {
+    pub decoded: DecodedMeta,
+    pub output_device: Option<String>,
+    pub output_rate: u32,
+    pub output_channels: usize,
+    pub volume: f32,
+    pub eq_bands: Option<usize>,
+    pub crossfade_secs: f32,
+}
+
 // what the decoder, the speaker and the ui share, all without locks except the rare error
 pub(crate) struct Shared {
     pub paused: AtomicBool,
@@ -38,6 +61,7 @@ pub(crate) struct Shared {
     // the sound output went away (unplugged, switched off), so the player opens it again
     pub lost: AtomicBool,
     pub error: Mutex<Option<String>>,
+    pub decoded: Mutex<DecodedMeta>,
     pub eq: eq::EqControl,
 }
 
@@ -56,6 +80,7 @@ impl Default for Shared {
             crossfade_ms: AtomicU32::new(0),
             lost: AtomicBool::new(false),
             error: Mutex::new(None),
+            decoded: Mutex::new(DecodedMeta::default()),
             eq: eq::EqControl::default(),
         }
     }
@@ -215,6 +240,21 @@ impl Player {
 
     pub fn has_song(&self) -> bool {
         self.current.is_some()
+    }
+
+    // active audio path numbers for the stream info sheet
+    pub fn stats(&self) -> Option<AudioStats> {
+        let out = self.output.as_ref()?;
+        let decoded = self.shared.decoded.lock().ok().map(|d| d.clone()).unwrap_or_default();
+        Some(AudioStats {
+            decoded,
+            output_device: out.device_name.clone(),
+            output_rate: out.rate,
+            output_channels: out.channels,
+            volume: self.volume,
+            eq_bands: self.eq.enabled.then_some(self.eq.bands.len()),
+            crossfade_secs: self.crossfade(),
+        })
     }
 
     // a song is loaded and asked to play, but nothing has reached the speaker yet

@@ -44,11 +44,25 @@ pub struct Pixels {
     pub theme: Option<[f32; 3]>,
 }
 
+// where the playing audio stream comes from and its container metadata for the stream info sheet
+#[derive(Clone, Debug, Default)]
+pub struct StreamMeta {
+    pub provider: String,
+    pub codec: String,
+    pub mime: Option<String>,
+    pub sample_rate: Option<i64>,
+    pub bitrate: Option<i64>,
+    pub loudness_db: Option<f64>,
+    pub file_size: Option<u64>,
+    pub media_id: String,
+}
+
 // a song ready to play, with its bytes arriving in the background and what youtube says about it
 pub struct Playable {
     pub buffer: Arc<StreamBuffer>,
     pub duration: Option<f64>,
     pub loudness_db: Option<f64>,
+    pub meta: StreamMeta,
 }
 
 // an album or a playlist, the way their page shows it
@@ -107,6 +121,7 @@ pub enum Reply {
     Profiles(ProfileNews),
     Modules(Vec<Module>),
     ArtistClip { id: String, clip: Option<PathBuf> },
+    SongAbout { song_id: String, about: mochy_core::song_about::SongAbout },
     VideoStream { song_id: String, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
 }
 
@@ -268,6 +283,7 @@ enum Request {
     ModuleSave(Module),
     ModuleRemove(String),
     ArtistClip { id: String, url: String, high_quality: bool },
+    SongAbout(SongItem),
     VideoStream { song: SongItem, high_quality: bool },
     DownloadUpdate(Release),
 }
@@ -828,6 +844,18 @@ impl Backend {
                                     let clip = crate::canvas::save_clip(&innertube.http, format!("{tier}_artist_{id}"), url, side, 28).await;
                                     Some(Reply::ArtistClip { id, clip })
                                 }
+                                Request::SongAbout(song) => {
+                                    let song_id = song.id.clone();
+                                    let out = outgoing.clone();
+                                    let wk = wake.clone();
+                                    mochy_core::song_about::load(&innertube, &song, move |about| {
+                                        if out.send(Reply::SongAbout { song_id: song_id.clone(), about }).is_ok() {
+                                            wk();
+                                        }
+                                    })
+                                    .await;
+                                    None
+                                }
                                 Request::VideoStream { song, high_quality } => {
                                     let song_id = song.id.clone();
                                     let stream = match innertube.find_music_video_id(&song).await {
@@ -1144,6 +1172,10 @@ impl Backend {
         let _ = self.requests.send(Request::ArtistClip { id: id.to_string(), url: url.to_string(), high_quality });
     }
 
+    pub fn song_about(&self, song: SongItem) {
+        let _ = self.requests.send(Request::SongAbout(song));
+    }
+
     pub fn video_stream(&self, song: SongItem, high_quality: bool) {
         let _ = self.requests.send(Request::VideoStream { song, high_quality });
     }
@@ -1426,11 +1458,13 @@ fn track_of(song: &SongItem) -> modules::Track {
 
 // a module's stream downloads the same way as youtube's, it just never asks youtube for a fresh link
 fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules::Found) -> Playable {
+    let provider = if found.module.is_empty() { "Module".into() } else { found.module.clone() };
+    let codec = if found.format.is_empty() { "MODULE".into() } else { found.format.to_uppercase() };
     let info = StreamInfo {
         url: found.url,
         proxy_url: String::new(),
         headers: Default::default(),
-        codec: if found.format.is_empty() { "MODULE".into() } else { found.format.to_uppercase() },
+        codec: codec.clone(),
         sample_rate: None,
         bitrate: None,
         loudness_db: None,
@@ -1438,11 +1472,14 @@ fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules
         is_hls: false,
         approx_duration: None,
         format_label: String::new(),
+        content_length: None,
+        mime_type: None,
         patched_init: None,
     };
     let buffer = StreamBuffer::new();
     tokio::spawn(download(innertube.clone(), song_id.to_string(), false, info, buffer.clone()));
-    Playable { buffer, duration: None, loudness_db: None }
+    let meta = StreamMeta { provider, codec, media_id: song_id.to_string(), ..StreamMeta::default() };
+    Playable { buffer, duration: None, loudness_db: None, meta }
 }
 
 // asks youtube where the song lives and starts downloading it, answering as soon as the first bytes can
@@ -1462,8 +1499,18 @@ async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: b
     }
     let buffer = StreamBuffer::new();
     let (duration, loudness_db) = (info.approx_duration, info.loudness_db);
+    let meta = StreamMeta {
+        provider: "YouTube Music".into(),
+        codec: info.codec.clone(),
+        mime: info.mime_type.clone(),
+        sample_rate: info.sample_rate,
+        bitrate: info.bitrate,
+        loudness_db: info.loudness_db,
+        file_size: info.content_length,
+        media_id: song_id.to_string(),
+    };
     tokio::spawn(download(innertube.clone(), song_id.to_string(), high_quality, info, buffer.clone()));
-    Ok(Playable { buffer, duration, loudness_db })
+    Ok(Playable { buffer, duration, loudness_db, meta })
 }
 
 // the whole song a chunk at a time into the buffer the decoder reads from, a link that stops working is swapped for a fresh one and the download carries on from the same byte

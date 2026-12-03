@@ -1310,6 +1310,7 @@ impl InnerTube {
         };
         let proxy_url = format!("http://127.0.0.1:{}/stream/{}", proxy_port, video_id);
 
+        let size = format.get("contentLength").int().and_then(|n| u64::try_from(n).ok());
         let info = StreamInfo {
             url,
             proxy_url,
@@ -1322,15 +1323,32 @@ impl InnerTube {
             is_hls: false,
             approx_duration: format.get("approxDurationMs").double().map(|ms| ms / 1000.0),
             format_label,
+            content_length: size,
+            mime_type: (!mime.is_empty()).then_some(mime),
             patched_init: None,
         };
-        let size = format.get("contentLength").int().and_then(|n| u64::try_from(n).ok());
         let init_end = format
             .get("initRange")
             .get("end")
             .int()
             .and_then(|n| u64::try_from(n).ok());
         Some((info, size, init_end))
+    }
+
+    // description text off youtube's player metadata for the song about sheet
+    pub async fn media_description(&self, video_id: &str) -> Option<String> {
+        let response = self
+            .post(
+                "player",
+                &YouTubeClient::WEB_REMIX,
+                json!({ "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true }),
+                &[],
+            )
+            .await
+            .ok()?;
+        let desc = response.get("videoDetails").get("shortDescription").string()?;
+        let trimmed = desc.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     // finds the official music video id matching a song, or returns its own id when it already is a video

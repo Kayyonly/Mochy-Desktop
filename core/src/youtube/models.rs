@@ -298,6 +298,10 @@ pub struct StreamInfo {
     pub is_hls: bool,
     pub approx_duration: Option<f64>,
     pub format_label: String,
+    #[serde(default)]
+    pub content_length: Option<u64>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
     #[serde(skip)]
     pub patched_init: Option<Vec<u8>>,
 }

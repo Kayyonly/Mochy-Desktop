@@ -37,6 +37,7 @@ struct Session {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track: u32,
+    meta: super::DecodedMeta,
     resampler: Option<Fft<f32>>,
     // decoded stereo waiting to fill a resampler chunk
     pending: Vec<f32>,
@@ -134,7 +135,12 @@ impl Decoder {
                 self.shared.decoded_all.store(false, Ordering::Release);
                 self.shared.ended.store(false, Ordering::Release);
                 self.current = match open(buffer.clone(), self.rate) {
-                    Ok(session) => Some(Track { session, buffer, gain, duration, frames: 0 }),
+                    Ok(session) => {
+                        if let Ok(mut slot) = self.shared.decoded.lock() {
+                            *slot = session.meta.clone();
+                        }
+                        Some(Track { session, buffer, gain, duration, frames: 0 })
+                    }
                     Err(e) => {
                         self.shared.fail(e);
                         None
@@ -240,6 +246,9 @@ impl Decoder {
         }
         if self.queued.is_some() {
             if let Some(next) = self.open_queued() {
+                if let Ok(mut slot) = self.shared.decoded.lock() {
+                    *slot = next.session.meta.clone();
+                }
                 self.mark_switch();
                 self.current = Some(next);
                 return;
@@ -317,6 +326,9 @@ impl Decoder {
                 if !rest.is_empty() {
                     spread(&std::mem::take(&mut rest), self.channels, &mut self.ready);
                 }
+                if let Ok(mut slot) = self.shared.decoded.lock() {
+                    *slot = f.next.session.meta.clone();
+                }
                 self.current = Some(f.next);
             }
         }
@@ -348,12 +360,21 @@ fn open(buffer: Arc<StreamBuffer>, out_rate: u32) -> Result<Session, String> {
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|_| "This song comes in a format the app can't play yet.".to_string())?;
     let in_rate = params.sample_rate.unwrap_or(44_100);
+    let channels = params.channels.as_ref().map(|c| c.count()).filter(|&n| n > 0);
+    let meta = super::DecodedMeta {
+        codec: Some(decoder.codec_info().short_name.to_uppercase()),
+        sample_rate: params.sample_rate,
+        channels,
+        bit_depth: params.bits_per_sample,
+        resampled_from: (in_rate != out_rate).then_some(in_rate),
+        resampled_to: (in_rate != out_rate).then_some(out_rate),
+    };
     let resampler = if in_rate == out_rate {
         None
     } else {
         Some(Fft::<f32>::new(in_rate as usize, out_rate as usize, CHUNK, 2, FixedSync::Input).map_err(|_| "Couldn't match the speaker's sample rate.".to_string())?)
     };
-    Ok(Session { format, decoder, track: track_id, resampler, pending: Vec::new(), skip: 0, scratch: Vec::new() })
+    Ok(Session { format, decoder, track: track_id, meta, resampler, pending: Vec::new(), skip: 0, scratch: Vec::new() })
 }
 
 impl Session {

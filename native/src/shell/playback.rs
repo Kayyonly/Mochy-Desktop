@@ -264,6 +264,7 @@ impl Shell {
                 Ok(song) => {
                     let loudness = if self.settings.normalize_volume { song.loudness_db } else { None };
                     let duration = song.duration.or(listed(self)).unwrap_or(0.0);
+                    self.stream_meta = Some(song.meta);
                     self.player.load(song.buffer, duration, loudness);
                 }
                 Err(message) => self.playback_failed(message),
@@ -276,6 +277,7 @@ impl Shell {
             if let (Ok(song), true, false) = (result, still_next, self.repeat) {
                 let loudness = if self.settings.normalize_volume { song.loudness_db } else { None };
                 let duration = song.duration.or(listed(self)).unwrap_or(0.0);
+                self.queued_stream_meta = Some(song.meta);
                 self.player.queue_next(song.buffer, duration, loudness);
                 self.play.queued_id = Some(song_id);
             }
@@ -375,6 +377,9 @@ impl Shell {
                 self.index = at;
                 self.reported = None;
                 self.play.stall = None;
+                if let Some(meta) = self.queued_stream_meta.take() {
+                    self.stream_meta = Some(meta);
+                }
                 if let Some(song) = self.queue.get(at).cloned() {
                     self.begin_song(song);
                 }
@@ -406,6 +411,7 @@ impl Shell {
         if self.play.queued_id.is_some() && (self.repeat || self.play.queued_id != next) {
             self.player.unqueue();
             self.play.queued_id = None;
+            self.queued_stream_meta = None;
         }
         let Some(next) = next else { return };
         if self.repeat || self.current.is_none() || self.steering_remote_name().is_some() {
