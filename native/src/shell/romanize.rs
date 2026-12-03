@@ -5,7 +5,8 @@ use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 use mochy_core::lyrics::models::{Lyrics, Ruby};
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Script {
@@ -131,10 +132,35 @@ pub fn reading_line(text: &str, ruby: &[Ruby]) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-// the same dictionary the phone's kuromoji reads, built into the app and loaded once
-fn segmenter() -> Option<&'static Segmenter> {
-    static SEGMENTER: OnceLock<Option<Segmenter>> = OnceLock::new();
-    SEGMENTER.get_or_init(|| load_dictionary("embedded://ipadic").ok().map(|d| Segmenter::new(Mode::Normal, d, None))).as_ref()
+// the ipadic dictionary is kept only while needed so going to the background can free its memory
+static SEGMENTER: Mutex<Option<Arc<Segmenter>>> = Mutex::new(None);
+static SEGMENTER_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn segmenter() -> Option<Arc<Segmenter>> {
+    if SEGMENTER_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut slot = SEGMENTER.lock().ok()?;
+    if let Some(seg) = slot.as_ref() {
+        return Some(seg.clone());
+    }
+    match load_dictionary("embedded://ipadic").ok().map(|d| Arc::new(Segmenter::new(Mode::Normal, d, None))) {
+        Some(seg) => {
+            *slot = Some(seg.clone());
+            Some(seg)
+        }
+        None => {
+            SEGMENTER_FAILED.store(true, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+// frees the japanese dictionary while the app sits in the background and reloads it lazily next time
+pub fn unload_dictionary() {
+    if let Ok(mut slot) = SEGMENTER.lock() {
+        *slot = None;
+    }
 }
 
 // a word's katakana reading from the dictionary, an unknown kana word reads as written and an unknown kanji word is read a character at a time
@@ -199,7 +225,7 @@ fn japanese_ruby(text: &str) -> Vec<Ruby> {
         .map(|t| {
             let surface = t.surface.to_string();
             let reading = t.get_detail(7).map(str::to_string);
-            reading_of(seg, &surface, reading.as_deref())
+            reading_of(&seg, &surface, reading.as_deref())
         })
         .collect();
     tokens

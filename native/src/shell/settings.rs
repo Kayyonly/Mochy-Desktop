@@ -3,9 +3,9 @@
 use super::devices;
 use super::settings_integrations::{self, IntegrationsUi};
 use super::settings_prefs::{
-    animated_covers_enabled, animations_enabled, autoplay_enabled, blur_enabled, blur_quality, build_eq_settings, canvas_background_enabled,
-    canvas_high_quality, element_blur_enabled, eq_gains, high_bloom_enabled, pref_bool, pref_f32, pref_str, romanize_enabled,
-    search_matches, set_eq_gains, set_pref, yt_video_enabled, Category, EQ_LABELS, EQ_PRESETS,
+    animated_covers_enabled, animations_enabled, autoplay_enabled, background_restriction_enabled, blur_enabled, blur_quality, build_eq_settings,
+    canvas_background_enabled, canvas_high_quality, element_blur_enabled, eq_gains, high_bloom_enabled, pref_bool, pref_f32, pref_str,
+    romanize_enabled, search_matches, set_eq_gains, set_pref, yt_video_enabled, Category, EQ_LABELS, EQ_PRESETS,
 };
 use super::transition_picture;
 use super::Shell;
@@ -894,12 +894,18 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
 
 fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let data_saver = pref_bool(&shell.settings, &["behavior", "dataSaver"], false);
+    let bg_restrict = background_restriction_enabled(&shell.settings);
 
     let (r_data, f_data) = toggle_row(ui, id("bh-saver"), Some("download"), "Data saver", data_saver);
+    let (r_bg, f_bg) = toggle_row(ui, id("bh-bg-restrict"), Some("clock"), "Background restriction", bg_restrict);
     let (r_exp, f_exp) = toggle_row(ui, id("bh-exp"), Some("close"), "Hide explicit songs on Home", shell.settings.hide_explicit);
 
     if f_data {
         set_pref(&mut shell.settings, &["behavior", "dataSaver"], json!(!data_saver));
+        *dirty = true;
+    }
+    if f_bg {
+        set_pref(&mut shell.settings, &["behavior", "backgroundRestriction"], json!(!bg_restrict));
         *dirty = true;
     }
     if f_exp {
@@ -910,7 +916,7 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
     col()
         .w_full()
         .child(page_title("App behaviour"))
-        .child(card_group().child(r_data).child(row_divider()).child(r_exp))
+        .child(card_group().child(r_data).child(row_divider()).child(r_bg).child(row_divider()).child(r_exp))
 }
 
 // customisation

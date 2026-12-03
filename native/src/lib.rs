@@ -32,6 +32,15 @@ const MIN_HEIGHT: f32 = 540.0;
 // while the window is hidden, playback is looked after this often, so the next song still starts and errors still show
 const BACKGROUND_TICK: Duration = Duration::from_millis(250);
 
+// how long an unfocused window waits before pausing decorative motion and trimming idle memory
+const UNFOCUSED_RESTRICT_AFTER: Duration = Duration::from_secs(5);
+
+// how often an idle visible window sweeps expired textures and text layouts
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+// short wait after the last frame so a gpu poll retires finished staging buffers
+const POST_FRAME_POLL_DELAY: Duration = Duration::from_millis(150);
+
 // how close to the window's edge the pointer has to be to resize a window that has no frame of its own
 const RESIZE_EDGE: f32 = 6.0;
 
@@ -116,12 +125,20 @@ struct Running {
     modifiers: ModifiersState,
     started: Instant,
     last_frame: Instant,
-    occluded: bool,
+    os_occluded: bool,
+    surface_occluded: bool,
+    minimized: bool,
+    focused: bool,
+    unfocused_since: Option<Instant>,
+    bg_trimmed: bool,
+    unfocused_trimmed: bool,
     // set when input or backend replies land, or when animations want another frame right away
     dirty: bool,
     next_wake: Option<Instant>,
     // when the hidden-window playback tick runs next
     next_background: Option<Instant>,
+    post_frame_poll: Option<Instant>,
+    next_idle_sweep: Option<Instant>,
     // the resize edge under the pointer on a frameless window, and when and where the top strip was last pressed
     edge: Option<ResizeDirection>,
     chrome_pressed: Option<(Instant, (f32, f32))>,
@@ -178,20 +195,56 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Moved(_) => r.chrome_pressed = None,
-            WindowEvent::Resized(size) => r.resize(size.width, size.height),
+            WindowEvent::Resized(size) => {
+                if size.width == 0 || size.height == 0 {
+                    r.minimized = true;
+                    r.sync_background_state();
+                } else {
+                    r.minimized = r.window.is_minimized().unwrap_or(false);
+                    r.surface_occluded = false;
+                    r.resize(size.width, size.height);
+                    r.sync_background_state();
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let size = r.window.inner_size();
-                r.resize(size.width, size.height);
+                if size.width == 0 || size.height == 0 {
+                    r.minimized = true;
+                    r.sync_background_state();
+                } else {
+                    r.minimized = r.window.is_minimized().unwrap_or(false);
+                    r.surface_occluded = false;
+                    r.resize(size.width, size.height);
+                    r.sync_background_state();
+                }
             }
             WindowEvent::Occluded(hidden) => {
-                r.occluded = hidden;
-                r.shell.set_hidden(hidden);
+                r.os_occluded = hidden;
                 if !hidden {
+                    r.surface_occluded = false;
                     r.dirty = true;
                 }
+                r.sync_background_state();
+            }
+            WindowEvent::Focused(focused) => {
+                r.focused = focused;
+                if focused {
+                    r.unfocused_since = None;
+                    r.surface_occluded = false;
+                    r.os_occluded = false;
+                    let size = r.window.inner_size();
+                    if size.width > 0 && size.height > 0 && r.window.is_minimized() != Some(true) {
+                        r.minimized = false;
+                    }
+                    r.dirty = true;
+                } else {
+                    r.unfocused_since = Some(Instant::now());
+                }
+                r.sync_background_state();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = ((position.x / scale) as f32, (position.y / scale) as f32);
+                r.surface_occluded = false;
                 r.ui.input.moved(x, y);
                 r.update_edge(x, y);
                 r.dirty = true;
@@ -339,7 +392,19 @@ impl ApplicationHandler for App {
                     r.dirty = true;
                 }
             }
-            WindowEvent::RedrawRequested => r.frame(),
+            WindowEvent::RedrawRequested => {
+                let size = r.window.inner_size();
+                if size.width > 0 && size.height > 0 && r.window.is_minimized() != Some(true) {
+                    r.minimized = false;
+                    if !r.os_occluded {
+                        r.surface_occluded = false;
+                    }
+                }
+                r.sync_background_state();
+                if !r.is_hidden() {
+                    r.frame();
+                }
+            }
             _ => {}
         }
     }
@@ -347,7 +412,7 @@ impl ApplicationHandler for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         if let Some(r) = &mut self.running {
             r.dirty = true;
-            if !r.occluded {
+            if !r.is_hidden() {
                 r.window.request_redraw();
             }
         }
@@ -362,32 +427,71 @@ impl ApplicationHandler for App {
         }
         #[cfg(target_os = "macos")]
         r.awake.set(r.shell.playing());
-        if r.occluded {
-            // nothing is drawn, but the music is still looked after
-            if !r.shell.needs_background() {
-                event_loop.set_control_flow(ControlFlow::Wait);
-                return;
-            }
-            let now = Instant::now();
-            if r.dirty || r.next_background.is_none_or(|at| now >= at) {
+        r.sync_background_state();
+        let now = Instant::now();
+        if r.is_hidden() {
+            // nothing is drawn, but backend replies and playback keep moving while hidden
+            if r.dirty || (r.shell.needs_background() && r.next_background.is_none_or(|at| now >= at)) {
                 r.dirty = false;
                 r.shell.background(r.started.elapsed().as_secs_f32());
-                r.next_background = Some(now + BACKGROUND_TICK);
+                r.next_background = r.shell.needs_background().then_some(now + BACKGROUND_TICK);
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(r.next_background.unwrap_or(now + BACKGROUND_TICK)));
+            if r.shell.needs_background() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(r.next_background.unwrap_or(now + BACKGROUND_TICK)));
+            } else {
+                r.next_background = None;
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
             return;
         }
-        let now = Instant::now();
+        if r.post_frame_poll.is_some_and(|at| now >= at) {
+            r.post_frame_poll = None;
+            r.poll_gpu_nonblocking();
+        }
+        if r.next_idle_sweep.is_some_and(|at| now >= at) {
+            r.next_idle_sweep = None;
+            let freed_pool = r.renderer.sweep_idle(&r.gpu);
+            let freed_text = r.text.sweep_idle();
+            let freed_img = r.shell.sweep_idle(&mut r.renderer);
+            if freed_pool || freed_img {
+                r.poll_gpu_nonblocking();
+            }
+            if freed_pool || freed_text || freed_img {
+                os_trim_memory();
+            }
+        }
         let due = r.next_wake.is_some_and(|at| now >= at);
         if r.dirty || due {
             r.dirty = false;
             r.next_wake = None;
             r.window.request_redraw();
             event_loop.set_control_flow(ControlFlow::Wait);
-        } else if let Some(at) = r.next_wake {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+            return;
+        }
+        let mut soonest = r.next_wake;
+        let mut push = |at: Instant| {
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(at),
+                None => at,
+            });
+        };
+        if let Some(at) = r.post_frame_poll {
+            push(at);
+        }
+        if !r.focused && !r.unfocused_trimmed && r.shell.background_restriction() {
+            if let Some(since) = r.unfocused_since {
+                push(since + UNFOCUSED_RESTRICT_AFTER);
+            }
+        }
+        if r.renderer.has_idle_pool() || r.text.has_cached_layouts() || r.shell.has_cached_images() {
+            let at = *r.next_idle_sweep.get_or_insert(now + IDLE_SWEEP_INTERVAL);
+            push(at);
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            r.next_idle_sweep = None;
+        }
+        match soonest {
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -418,20 +522,23 @@ impl Running {
         let (gpu, surface) = gfx::Gpu::open_window(window.clone(), gpu_prefs, Arc::new(diag::log))?;
 
         let caps = surface.get_capabilities(&gpu.adapter);
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).or(caps.formats.first().copied()).ok_or("This window can't be drawn into.")?;
+        let format = pick_surface_format(&caps).ok_or("This window can't be drawn into.")?;
+        let color_space = pick_color_space(&caps, format);
+        let alpha_mode = pick_alpha_mode(&caps);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            alpha_mode,
             view_formats: vec![],
         };
         surface.configure(&gpu.device, &config);
+        diag::log(&format!("surface ready: {:?} {:?} {:?}", format, color_space, alpha_mode));
 
         let text = gfx::TextSystem::new_fast(wake.clone());
         let mut renderer = gfx::Renderer::new(&gpu, &text);
@@ -449,10 +556,18 @@ impl Running {
             modifiers: ModifiersState::empty(),
             started: Instant::now(),
             last_frame: Instant::now(),
-            occluded: false,
+            os_occluded: false,
+            surface_occluded: false,
+            minimized: false,
+            focused: true,
+            unfocused_since: None,
+            bg_trimmed: false,
+            unfocused_trimmed: false,
             dirty: true,
             next_wake: None,
             next_background: None,
+            post_frame_poll: None,
+            next_idle_sweep: None,
             edge: None,
             chrome_pressed: None,
             close_requested: false,
@@ -462,10 +577,65 @@ impl Running {
         })
     }
 
+    fn is_hidden(&self) -> bool {
+        self.surface.is_none() || self.os_occluded || self.surface_occluded || self.minimized
+    }
+
+    fn poll_gpu_nonblocking(&self) {
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| {
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        });
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        }
+    }
+
+    // keeps background restriction in step with visibility and focus across windows, linux and macos
+    fn sync_background_state(&mut self) {
+        if self.is_hidden() {
+            self.shell.set_hidden(true);
+            if !self.bg_trimmed && self.shell.background_restriction() {
+                self.bg_trimmed = true;
+                self.unfocused_trimmed = true;
+                self.post_frame_poll = None;
+                self.next_idle_sweep = None;
+                self.next_wake = None;
+                self.shell.enter_background(&mut self.renderer);
+                self.renderer.trim_background(&self.gpu);
+                self.text.trim_background();
+                self.scene.trim_background();
+                self.ui.trim_background();
+                os_trim_memory();
+            }
+            return;
+        }
+        if self.bg_trimmed || self.shell.is_hidden() {
+            self.bg_trimmed = false;
+            self.shell.set_hidden(false);
+            self.dirty = true;
+        }
+        if !self.focused && self.shell.background_restriction() {
+            if !self.unfocused_trimmed && self.unfocused_since.is_some_and(|at| at.elapsed() >= UNFOCUSED_RESTRICT_AFTER) {
+                self.unfocused_trimmed = true;
+                self.shell.trim_unfocused(&mut self.renderer);
+                self.renderer.clear_pool(&self.gpu);
+                self.text.trim_soft();
+                os_trim_memory();
+                self.dirty = true;
+            }
+        } else if self.unfocused_trimmed || self.shell.is_restricted() {
+            self.unfocused_trimmed = false;
+            self.shell.set_restricted(false);
+            self.dirty = true;
+        }
+    }
+
     // the surface goes before android destroys the window under it; the music carries on in the background
     fn detach_surface(&mut self) {
         self.surface = None;
-        self.shell.set_hidden(true);
+        self.sync_background_state();
     }
 
     fn attach_surface(&mut self) -> Result<(), String> {
@@ -478,7 +648,10 @@ impl Running {
         self.config.height = size.height.max(1);
         surface.configure(&self.gpu.device, &self.config);
         self.surface = Some(surface);
-        self.shell.set_hidden(false);
+        self.os_occluded = false;
+        self.surface_occluded = false;
+        self.minimized = false;
+        self.sync_background_state();
         self.dirty = true;
         self.window.request_redraw();
         Ok(())
@@ -577,9 +750,42 @@ impl Running {
     }
 
     fn frame_inner(&mut self) {
-        if self.surface.is_none() {
+        if self.is_hidden() {
             return;
         }
+        let size = self.window.inner_size();
+        // skip drawing before any queue writes when minimised so staging buffers never pile up
+        if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
+            self.minimized = true;
+            self.sync_background_state();
+            return;
+        }
+        // acquire the swapchain image before pumping textures so occluded or lost frames never leak staging writes
+        let (frame, suboptimal) = match self.surface.as_ref().map(|s| s.get_current_texture()) {
+            Some(wgpu::CurrentSurfaceTexture::Success(t)) => (t, false),
+            Some(wgpu::CurrentSurfaceTexture::Suboptimal(t)) => (t, true),
+            Some(wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
+                if let Some(surface) = &self.surface {
+                    surface.configure(&self.gpu.device, &self.config);
+                }
+                self.dirty = true;
+                return;
+            }
+            Some(wgpu::CurrentSurfaceTexture::Occluded) => {
+                self.surface_occluded = true;
+                self.sync_background_state();
+                return;
+            }
+            Some(wgpu::CurrentSurfaceTexture::Timeout) => {
+                if !self.focused {
+                    self.surface_occluded = true;
+                    self.sync_background_state();
+                }
+                return;
+            }
+            _ => return,
+        };
+
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -589,14 +795,6 @@ impl Running {
             self.dirty = true;
         }
         self.shell.pump(&self.gpu, &mut self.renderer);
-        let size = self.window.inner_size();
-        // windows reports zero size while minimized, so skip drawing while keeping music ticking
-        if size.width == 0 || size.height == 0 {
-            if self.shell.needs_background() {
-                self.next_wake = Some(Instant::now() + BACKGROUND_TICK);
-            }
-            return;
-        }
         let scale = self.window.scale_factor() as f32;
         let (lw, lh) = (size.width as f32 / scale, size.height as f32 / scale);
         self.scene.begin(lw, lh, scale);
@@ -604,23 +802,22 @@ impl Running {
         self.shell.frame(&mut self.ui, &mut self.scene, &mut self.text, time);
         let ui_moving = self.ui.end();
 
-        let Some(surface) = &self.surface else { return };
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                surface.configure(&self.gpu.device, &self.config);
-                self.dirty = true;
-                return;
-            }
-            _ => return,
-        };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let target = Some((&view, self.config.format));
+        let target = Some((&view, self.config.format, self.config.color_space));
         self.renderer.render(&self.gpu, &mut self.scene, &mut self.text, size.width, size.height, target);
+        drop(view);
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
-        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        if suboptimal {
+            self.config.width = size.width.max(1);
+            self.config.height = size.height.max(1);
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.gpu.device, &self.config);
+            }
+        }
         self.shell.end_frame(&mut self.renderer);
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        self.post_frame_poll = Some(Instant::now() + POST_FRAME_POLL_DELAY);
         self.shell.maximized = self.window.is_maximized();
         self.shell.fullscreen = self.window.fullscreen().is_some();
         match self.shell.window_request.take() {
@@ -638,6 +835,12 @@ impl Running {
             None => {}
         }
 
+        if self.is_hidden() {
+            self.dirty = false;
+            self.next_wake = None;
+            return;
+        }
+
         if ui_moving || self.close_requested {
             self.dirty = true;
             self.next_wake = None;
@@ -653,6 +856,33 @@ impl Running {
         }
     }
 }
+
+// asks the os allocator to hand back freed heap pages when entering the background
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn os_trim_memory() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+// asks windows to trim unused working set pages while minimised or unfocused
+#[cfg(target_os = "windows")]
+fn os_trim_memory() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessWorkingSetSize(process: *mut core::ffi::c_void, min_size: usize, max_size: usize) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+fn os_trim_memory() {}
 
 // switches the window into real os fullscreen (native space on mac, borderless monitor fill on windows and linux)
 fn toggle_fullscreen(window: &Window) {
@@ -881,7 +1111,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         ui.begin(t, 1.0 / 60.0);
         shell.frame(ui, &mut scene, &mut text, t);
         ui.end();
-        renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format)));
+        renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format, wgpu::SurfaceColorSpace::Srgb)));
         shell.end_frame(&mut renderer);
     };
 
@@ -1003,7 +1233,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
                 shell.frame(&mut ui, &mut scene, &mut text, t);
                 ui.end();
                 let mid = Instant::now();
-                renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format)));
+                renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format, wgpu::SurfaceColorSpace::Srgb)));
                 shell.end_frame(&mut renderer);
                 let done = Instant::now();
                 ui_s += (mid - frame).as_secs_f64();
@@ -1093,5 +1323,91 @@ fn audio_check(gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
             return Err(format!("nothing played within 40s (picked: {picked}, position {:.2}s)", shell.player.position()));
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// prefers 8 bit sdr formats before float targets so hyprland never reads srgb ui as linear scrgb
+fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::TextureFormat> {
+    const PREFERRED: &[wgpu::TextureFormat] = &[
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Rgb10a2Unorm,
+    ];
+    for &fmt in PREFERRED {
+        if caps.formats.contains(&fmt) && caps.color_spaces(fmt).contains(wgpu::SurfaceColorSpaces::SRGB) {
+            return Some(fmt);
+        }
+    }
+    for &fmt in PREFERRED {
+        if caps.formats.contains(&fmt) {
+            return Some(fmt);
+        }
+    }
+    caps.formats
+        .iter()
+        .copied()
+        .find(|f| !f.is_srgb() && *f != wgpu::TextureFormat::Rgba16Float)
+        .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+        .or_else(|| caps.formats.first().copied())
+}
+
+// locks the swapchain to plain srgb when supported so wayland color management never washes dark ui out
+fn pick_color_space(caps: &wgpu::SurfaceCapabilities, format: wgpu::TextureFormat) -> wgpu::SurfaceColorSpace {
+    if caps.color_spaces(format).contains(wgpu::SurfaceColorSpaces::SRGB) {
+        wgpu::SurfaceColorSpace::Srgb
+    } else {
+        wgpu::SurfaceColorSpace::Auto
+    }
+}
+
+// prefers opaque compositing so wayland compositors never alpha blend or blur behind the window
+fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode {
+    [wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::Inherit]
+        .into_iter()
+        .find(|m| caps.alpha_modes.contains(m))
+        .or_else(|| caps.alpha_modes.first().copied())
+        .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    #[test]
+    fn skips_float_hdr_and_picks_opaque_srgb_on_wayland() {
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ],
+            format_capabilities: vec![
+                wgpu::SurfaceFormatCapabilities {
+                    format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                    color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                },
+                wgpu::SurfaceFormatCapabilities {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    color_spaces: wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+                },
+                wgpu::SurfaceFormatCapabilities {
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                },
+            ],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        };
+        let format = pick_surface_format(&caps).unwrap();
+        assert_eq!(format, wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(pick_color_space(&caps, format), wgpu::SurfaceColorSpace::Srgb);
+        assert_eq!(pick_alpha_mode(&caps), wgpu::CompositeAlphaMode::Opaque);
+        assert!(!gfx::present_needs_linear(format, wgpu::SurfaceColorSpace::Srgb));
+        assert!(gfx::present_needs_linear(wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::SurfaceColorSpace::Srgb));
+        assert!(gfx::present_needs_linear(wgpu::TextureFormat::Rgba16Float, wgpu::SurfaceColorSpace::Auto));
+        assert!(gfx::present_needs_linear(wgpu::TextureFormat::Rgba16Float, wgpu::SurfaceColorSpace::ExtendedSrgbLinear));
     }
 }

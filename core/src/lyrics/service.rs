@@ -7,14 +7,18 @@ use crate::youtube::innertube::InnerTube;
 use crate::youtube::models::WatchEndpoint;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock};
+
+// caps cached lyrics so long listening sessions never hold hundreds of full provider payloads
+const MAX_LYRICS_CACHE: usize = 24;
+const MAX_CHOSEN_CACHE: usize = 64;
 
 pub struct LyricsService {
     http: Arc<LyricsHTTP>,
     innertube: Arc<InnerTube>,
-    cache: RwLock<HashMap<String, LyricsOutcome>>,
-    chosen: RwLock<HashMap<String, Lyrics>>,
+    cache: RwLock<HashMap<String, (LyricsOutcome, Instant)>>,
+    chosen: RwLock<HashMap<String, (Lyrics, Instant)>>,
 }
 
 impl LyricsService {
@@ -34,13 +38,13 @@ impl LyricsService {
         ordered_enabled: &[LyricsProvider],
         order_first: bool,
     ) -> LyricsOutcome {
-        if let Some(picked) = self.chosen.read().await.get(&query.video_id).cloned() {
+        if let Some((picked, _)) = self.chosen.read().await.get(&query.video_id).cloned() {
             let candidates = self
                 .cache
                 .read()
                 .await
                 .get(&query.video_id)
-                .map(|c| c.candidates.clone())
+                .map(|(c, _)| c.candidates.clone())
                 .unwrap_or_default();
             return LyricsOutcome {
                 best: Some(picked),
@@ -48,7 +52,7 @@ impl LyricsService {
             };
         }
 
-        if let Some(cached) = self.cache.read().await.get(&query.video_id).cloned() {
+        if let Some((cached, _)) = self.cache.read().await.get(&query.video_id).cloned() {
             return cached;
         }
 
@@ -80,10 +84,14 @@ impl LyricsService {
             candidates,
         };
         if outcome.best.as_ref().map(|b| b.is_synced).unwrap_or(false) {
-            self.cache
-                .write()
-                .await
-                .insert(query.video_id.clone(), outcome.clone());
+            let mut cache = self.cache.write().await;
+            while cache.len() >= MAX_LYRICS_CACHE {
+                let Some(oldest) = cache.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                cache.remove(&oldest);
+            }
+            cache.insert(query.video_id.clone(), (outcome.clone(), Instant::now()));
         }
         outcome
     }
@@ -97,17 +105,22 @@ impl LyricsService {
             .collect(&query, ordered_enabled, ordered_enabled, false)
             .await;
         let mut cache = self.cache.write().await;
-        if let Some(existing) = cache.get_mut(&query.video_id) {
+        if let Some((existing, at)) = cache.get_mut(&query.video_id) {
             existing.candidates = candidates.clone();
+            *at = Instant::now();
         }
         candidates
     }
 
     pub async fn choose(&self, lyrics: Lyrics, video_id: &str) {
-        self.chosen
-            .write()
-            .await
-            .insert(video_id.to_string(), lyrics);
+        let mut chosen = self.chosen.write().await;
+        while chosen.len() >= MAX_CHOSEN_CACHE {
+            let Some(oldest) = chosen.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            chosen.remove(&oldest);
+        }
+        chosen.insert(video_id.to_string(), (lyrics, Instant::now()));
     }
 
     pub async fn forget(&self, video_id: &str) {

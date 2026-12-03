@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 const SIZE_STEP: u32 = 64;
 
 // offscreen textures unused for this long are handed back to the gpu regardless of frame rate
-const IDLE_AGE: Duration = Duration::from_secs(6);
+const IDLE_AGE: Duration = Duration::from_secs(4);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 pub(crate) struct PoolTex {
@@ -17,7 +17,7 @@ pub(crate) struct PoolTex {
     pub height: u32,
     busy: bool,
     last_used: Instant,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
 }
 
 #[derive(Default)]
@@ -59,7 +59,7 @@ impl Pool {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind = texture_bind(gpu, layout, sampler, &view);
-        self.items.push(PoolTex { view, bind, width, height, busy: true, last_used: now, _texture: texture });
+        self.items.push(PoolTex { view, bind, width, height, busy: true, last_used: now, texture });
         self.items.len() - 1
     }
 
@@ -68,20 +68,53 @@ impl Pool {
         self.items[i].busy = false;
     }
 
+    pub fn has_items(&self) -> bool {
+        !self.items.is_empty()
+    }
+
+    // frees idle offscreen textures on timers as well as between frames so quiet windows release vram
+    pub fn sweep_idle(&mut self) -> bool {
+        let now = Instant::now();
+        if self.last_sweep.is_some_and(|at| now.saturating_duration_since(at) < SWEEP_EVERY) {
+            return false;
+        }
+        self.last_sweep = Some(now);
+        let before = self.items.len();
+        self.items.retain(|t| {
+            let keep = t.busy || now.saturating_duration_since(t.last_used) < IDLE_AGE;
+            if !keep {
+                t.texture.destroy();
+            }
+            keep
+        });
+        if self.items.len() != before {
+            self.generation += 1;
+            if self.items.is_empty() {
+                self.items.shrink_to_fit();
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn end_frame(&mut self) {
         for t in &mut self.items {
             t.busy = false;
         }
-        let now = Instant::now();
-        if self.last_sweep.is_some_and(|at| now.saturating_duration_since(at) < SWEEP_EVERY) {
+        let _ = self.sweep_idle();
+    }
+
+    // destroys every pooled offscreen texture right away when the window goes to the background
+    pub fn clear(&mut self) {
+        if self.items.is_empty() {
             return;
         }
-        self.last_sweep = Some(now);
-        let before = self.items.len();
-        self.items.retain(|t| now.saturating_duration_since(t.last_used) < IDLE_AGE);
-        if self.items.len() != before {
-            self.generation += 1;
+        for t in self.items.drain(..) {
+            t.texture.destroy();
         }
+        self.items.shrink_to_fit();
+        self.generation += 1;
+        self.last_sweep = None;
     }
 }
 

@@ -118,7 +118,8 @@ pub struct Ui {
     wheeled: HashMap<Id, f32>,
     engine: layout::Engine,
     // small bits of state an element keeps between frames, like a button's spring
-    memory: HashMap<Id, Box<dyn Any>>,
+    memory: HashMap<Id, (u64, Box<dyn Any>)>,
+    frame_id: u64,
     time: f32,
     dt: f32,
     moving: bool,
@@ -154,6 +155,7 @@ impl Ui {
             wheeled: HashMap::new(),
             engine: layout::Engine::default(),
             memory: HashMap::new(),
+            frame_id: 0,
             time: 0.0,
             dt: 1.0 / 60.0,
             moving: false,
@@ -162,6 +164,7 @@ impl Ui {
 
     // reads the pointer against last frame's boxes, so whatever was drawn on top decides hover and clicks
     pub fn begin(&mut self, time: f32, dt: f32) {
+        self.frame_id = self.frame_id.wrapping_add(1);
         self.time = time;
         self.dt = dt;
         self.moving = false;
@@ -251,11 +254,13 @@ impl Ui {
 
     // a value this element keeps from frame to frame, made fresh the first time it's asked for
     pub fn memory<T: Default + 'static>(&mut self, id: Id) -> &mut T {
-        let slot = self.memory.entry(id).or_insert_with(|| Box::new(T::default()));
-        if !slot.is::<T>() {
-            *slot = Box::new(T::default());
+        let frame = self.frame_id;
+        let slot = self.memory.entry(id).or_insert_with(|| (frame, Box::new(T::default())));
+        slot.0 = frame;
+        if !slot.1.is::<T>() {
+            slot.1 = Box::new(T::default());
         }
-        slot.downcast_mut::<T>().expect("just made the right kind")
+        slot.1.downcast_mut::<T>().expect("just made the right kind")
     }
 
     pub fn hovered(&self, id: Id) -> bool {
@@ -478,6 +483,32 @@ impl Ui {
         self.next_hits.clear();
         self.input.end_frame();
         self.anims.end_frame();
+        if self.frame_id.is_multiple_of(120) || self.memory.len() > 256 {
+            let now = self.frame_id;
+            self.memory.retain(|_, (seen, _)| now.wrapping_sub(*seen) <= 120);
+        }
+        if self.wheeled.len() > 64 {
+            let now = self.time;
+            self.wheeled.retain(|_, at| now - *at < 60.0);
+        }
+        if self.scrolls.len() > 64 {
+            self.scrolls.retain(|_, s| s.offset > 0.0 || s.target > 0.0);
+        }
         self.moving
+    }
+
+    // drops transient ui state and layout slabs while hidden without losing scroll positions
+    pub fn trim_background(&mut self) {
+        self.hits.clear();
+        self.hits.shrink_to_fit();
+        self.next_hits.clear();
+        self.next_hits.shrink_to_fit();
+        self.memory.clear();
+        self.memory.shrink_to_fit();
+        self.wheeled.clear();
+        self.wheeled.shrink_to_fit();
+        self.anims.trim_background();
+        self.engine.trim_background();
+        self.icons.trim_background();
     }
 }

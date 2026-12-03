@@ -6,8 +6,8 @@ use mochy_core::youtube::models::VideoStreamInfo;
 use rust_h264::decoder::{ChromaFormat, Frame, OrderedDecoder};
 use rust_h264::nal::{parse_avcc, parse_avcc_config};
 use std::collections::VecDeque;
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -44,6 +44,12 @@ impl FrameSlot {
         if self.spare.is_none() {
             self.spare = Some(buf);
         }
+    }
+
+    // frees both frame buffers when the decoder sleeps so offscreen covers hold no rgba memory
+    pub(crate) fn clear(&mut self) {
+        self.ready = None;
+        self.spare = None;
     }
 }
 
@@ -753,9 +759,12 @@ pub(crate) fn resolve_link(base: &str, link: &str) -> String {
     }
 }
 
-// decodes a cached h.264 mp4 in a loop without spawning worker threads per frame
+// decodes a cached h.264 mp4 in a loop by reading one sample at a time from disk instead of keeping the whole clip in ram
 pub(crate) struct PureH264Loop {
-    data: Vec<u8>,
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    file_len: usize,
+    sample_buf: Vec<u8>,
     track: Mp4Track,
     length_size: usize,
     decoder: Option<OrderedDecoder>,
@@ -767,12 +776,18 @@ pub(crate) struct PureH264Loop {
 impl PureH264Loop {
     pub(crate) fn open(path: &Path) -> Option<Self> {
         let data = std::fs::read(path).ok()?;
+        let file_len = data.len();
         let track = Mp4Track::parse(&data)?;
+        drop(data);
         let cfg = parse_avcc_config(&track.avcc).ok()?;
         let length_size = cfg.length_size;
         let frame_time = track.frame_duration(None);
+        let file = std::fs::File::open(path).ok();
         let mut me = Self {
-            data,
+            path: path.to_path_buf(),
+            file,
+            file_len,
+            sample_buf: Vec::new(),
             track,
             length_size,
             decoder: None,
@@ -790,10 +805,13 @@ impl PureH264Loop {
         self.frame_time
     }
 
-    // releases the decoded picture buffer while the cover or banner is offscreen
+    // releases the decoded picture buffer, file handle and sample scratch while the cover or banner is offscreen
     pub(crate) fn hibernate(&mut self) {
         self.decoder = None;
         self.pending.clear();
+        self.pending.shrink_to_fit();
+        self.file = None;
+        self.sample_buf = Vec::new();
         self.sample_idx = 0;
     }
 
@@ -820,16 +838,26 @@ impl PureH264Loop {
         if self.decoder.is_none() && !self.restart() {
             return None;
         }
+        if self.file.is_none() {
+            self.file = std::fs::File::open(&self.path).ok();
+        }
         let mut wraps = 0u8;
         while wraps < 2 {
             while self.sample_idx < self.track.samples.len() {
                 let s = self.track.samples[self.sample_idx];
                 self.sample_idx += 1;
                 let end = s.offset.saturating_add(s.size);
-                if end > self.data.len() {
+                if s.size == 0 || end > self.file_len {
                     continue;
                 }
-                let nals = parse_avcc(&self.data[s.offset..end], self.length_size);
+                if self.sample_buf.len() < s.size {
+                    self.sample_buf.resize(s.size, 0);
+                }
+                let Some(file) = self.file.as_mut() else { return None };
+                if file.seek(SeekFrom::Start(s.offset as u64)).is_err() || file.read_exact(&mut self.sample_buf[..s.size]).is_err() {
+                    continue;
+                }
+                let nals = parse_avcc(&self.sample_buf[..s.size], self.length_size);
                 if let Some(dec) = self.decoder.as_mut() {
                     for nal in &nals {
                         if let Ok(frames) = dec.decode_nal(nal) {
@@ -1210,6 +1238,7 @@ pub struct YoutubeVideoPlayer {
     height: u32,
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    hibernate_now: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     clock_ms: Arc<AtomicU64>,
     latest: Arc<Mutex<FrameSlot>>,
@@ -1222,20 +1251,22 @@ impl YoutubeVideoPlayer {
         let side = if high_quality { crate::canvas::FRAME_SIZE_HQ } else { crate::canvas::FRAME_SIZE_LQ };
         let stop = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(true));
+        let hibernate_now = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let clock_ms = Arc::new(AtomicU64::new(0));
         let latest = Arc::new(Mutex::new(FrameSlot::default()));
         let latest_edges: Arc<Mutex<Option<VideoEdgeColors>>> = Arc::new(Mutex::new(None));
-        let (stop_bg, vis_bg, paused_bg, clk_bg, frames, edges) = (
+        let (stop_bg, vis_bg, hib_bg, paused_bg, clk_bg, frames, edges) = (
             stop.clone(),
             visible.clone(),
+            hibernate_now.clone(),
             paused.clone(),
             clock_ms.clone(),
             latest.clone(),
             latest_edges.clone(),
         );
         let _ = std::thread::Builder::new().name("mochy-yt-video".into()).spawn(move || {
-            run_yt_video(stream, side, side, &stop_bg, &vis_bg, &paused_bg, &clk_bg, &frames, &edges, &wake);
+            run_yt_video(stream, side, side, &stop_bg, &vis_bg, &hib_bg, &paused_bg, &clk_bg, &frames, &edges, &wake);
         });
         Self {
             song_id,
@@ -1243,6 +1274,7 @@ impl YoutubeVideoPlayer {
             height: side,
             stop,
             visible,
+            hibernate_now,
             paused,
             clock_ms,
             latest,
@@ -1256,6 +1288,9 @@ impl YoutubeVideoPlayer {
     }
 
     pub fn set_visible(&self, on: bool) {
+        if on {
+            self.hibernate_now.store(false, Ordering::Relaxed);
+        }
         self.visible.store(on, Ordering::Relaxed);
     }
 
@@ -1284,8 +1319,32 @@ impl YoutubeVideoPlayer {
         self.latest_edges.lock().ok().and_then(|mut s| s.take())
     }
 
+    // drops the video texture and cpu frame buffers right away when going to the background
+    pub fn release_gpu(&mut self, renderer: &mut Renderer) {
+        self.visible.store(false, Ordering::Relaxed);
+        self.hibernate_now.store(true, Ordering::Relaxed);
+        if let Some(id) = self.texture.take() {
+            renderer.remove_image(id);
+        }
+        if let Ok(mut s) = self.latest.lock() {
+            s.clear();
+        }
+    }
+
+    // stops decoding immediately and returns any texture id so the renderer can destroy it later
+    pub fn stop_and_take_textures(&mut self) -> Vec<ImageId> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut s) = self.latest.lock() {
+            s.clear();
+        }
+        self.texture.take().into_iter().collect()
+    }
+
     pub fn dispose(mut self, renderer: &mut Renderer) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut s) = self.latest.lock() {
+            s.clear();
+        }
         if let Some(id) = self.texture.take() {
             renderer.remove_image(id);
         }
@@ -1305,6 +1364,7 @@ fn run_yt_video(
     height: u32,
     stop: &AtomicBool,
     visible: &AtomicBool,
+    hibernate_now: &AtomicBool,
     paused: &AtomicBool,
     clock_ms: &AtomicU64,
     frames: &Mutex<FrameSlot>,
@@ -1333,10 +1393,11 @@ fn run_yt_video(
         dec
     };
 
+    let frame_bytes = (width * height * 4) as usize;
     let mut decoder: Option<OrderedDecoder> = Some(make_decoder());
     let mut pending: VecDeque<Frame> = VecDeque::new();
     let mut scaler = YuvScaler::default();
-    let mut buf = vec![0u8; (width * height * 4) as usize];
+    let mut buf = vec![0u8; frame_bytes];
     let mut last_seg: Option<usize> = None;
     let mut last_edge_sample: Option<Instant> = None;
     let mut hidden_since: Option<Instant> = None;
@@ -1344,10 +1405,18 @@ fn run_yt_video(
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
             let since = *hidden_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= HIBERNATE_AFTER {
+            if hibernate_now.load(Ordering::Relaxed) || since.elapsed() >= HIBERNATE_AFTER {
                 decoder = None;
                 pending.clear();
+                pending.shrink_to_fit();
                 last_seg = None;
+                if !buf.is_empty() {
+                    buf = Vec::new();
+                }
+                scaler = YuvScaler::default();
+                if let Ok(mut slot) = frames.lock() {
+                    slot.clear();
+                }
             }
             std::thread::sleep(Duration::from_millis(120));
             continue;
@@ -1386,10 +1455,18 @@ fn run_yt_video(
             }
             while !visible.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 let since = *hidden_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= HIBERNATE_AFTER {
+                if hibernate_now.load(Ordering::Relaxed) || since.elapsed() >= HIBERNATE_AFTER {
                     decoder = None;
                     pending.clear();
+                    pending.shrink_to_fit();
                     last_seg = None;
+                    if !buf.is_empty() {
+                        buf = Vec::new();
+                    }
+                    scaler = YuvScaler::default();
+                    if let Ok(mut slot) = frames.lock() {
+                        slot.clear();
+                    }
                     seeked_away = true;
                     break;
                 }
@@ -1423,6 +1500,9 @@ fn run_yt_video(
                 }
                 // skip color conversion while fast forwarding through a segment after a seek
                 if pts + 0.12 >= live_secs {
+                    if buf.len() != frame_bytes {
+                        buf.resize(frame_bytes, 0);
+                    }
                     scaler.convert(&frame, width, height, &mut buf);
                     if last_edge_sample.is_none_or(|t| t.elapsed() >= EDGE_SAMPLE_INTERVAL) {
                         last_edge_sample = Some(Instant::now());
@@ -1613,5 +1693,8 @@ mod tests {
         let taken2 = slot.take_ready().expect("second frame ready");
         assert_eq!(taken2.as_ptr(), ptr_second);
         assert_eq!(taken2[0], 2);
+        slot.recycle(taken2);
+        slot.clear();
+        assert!(slot.take_ready().is_none());
     }
 }

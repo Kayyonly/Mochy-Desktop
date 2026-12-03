@@ -416,6 +416,27 @@ impl Scene {
         self.open_layers = 0;
     }
 
+    // releases recorded draw buffers while hidden so peak frame capacity returns to the os
+    pub fn trim_background(&mut self) {
+        self.quads.clear();
+        self.quads.shrink_to_fit();
+        self.cmds.clear();
+        self.cmds.shrink_to_fit();
+        self.layers.clear();
+        self.layers.shrink_to_fit();
+        self.backdrops.clear();
+        self.backdrops.shrink_to_fit();
+        self.fills.clear();
+        self.fills.shrink_to_fit();
+        self.clips.clear();
+        self.clips.shrink_to_fit();
+        self.transforms.clear();
+        self.transforms.shrink_to_fit();
+        self.opacities.clear();
+        self.opacities.shrink_to_fit();
+        self.open_layers = 0;
+    }
+
     pub fn width(&self) -> f32 {
         self.width
     }

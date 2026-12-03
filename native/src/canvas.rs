@@ -1083,6 +1083,7 @@ pub struct CanvasPlayer {
     height: u32,
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    hibernate_now: Arc<AtomicBool>,
     background: Arc<AtomicBool>,
     latest: Arc<Mutex<FrameSlot>>,
     latest_bg: Arc<Mutex<FrameSlot>>,
@@ -1100,19 +1101,27 @@ impl CanvasPlayer {
     pub fn start_sized(song_id: String, clip_path: PathBuf, width: u32, height: u32, wake: Wake) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(true));
+        let hibernate_now = Arc::new(AtomicBool::new(false));
         let background = Arc::new(AtomicBool::new(false));
         let latest = Arc::new(Mutex::new(FrameSlot::default()));
         let latest_bg = Arc::new(Mutex::new(FrameSlot::default()));
-        let (stop_bg, visible_bg, wants_bg, frames, bgs) = (stop.clone(), visible.clone(), background.clone(), latest.clone(), latest_bg.clone());
+        let (stop_bg, visible_bg, hib_bg, wants_bg, frames, bgs) = (
+            stop.clone(),
+            visible.clone(),
+            hibernate_now.clone(),
+            background.clone(),
+            latest.clone(),
+            latest_bg.clone(),
+        );
         let _ = std::thread::Builder::new().name("mochy-canvas".into()).spawn(move || {
             if let Some(mut decoder) = PureH264Loop::open(&clip_path) {
-                run_pure_h264(&mut decoder, width, height, &stop_bg, &visible_bg, &wants_bg, &frames, &bgs, &wake);
+                run_pure_h264(&mut decoder, width, height, &stop_bg, &visible_bg, &hib_bg, &wants_bg, &frames, &bgs, &wake);
                 return;
             }
             #[cfg(not(target_os = "android"))]
-            run_ffmpeg_pipe(&clip_path, width, height, &stop_bg, &visible_bg, &wants_bg, &frames, &bgs, &wake);
+            run_ffmpeg_pipe(&clip_path, width, height, &stop_bg, &visible_bg, &hib_bg, &wants_bg, &frames, &bgs, &wake);
         });
-        Self { song_id, width, height, stop, visible, background, latest, latest_bg, texture: None, bg_texture: None }
+        Self { song_id, width, height, stop, visible, hibernate_now, background, latest, latest_bg, texture: None, bg_texture: None }
     }
 
     pub fn song_id(&self) -> &str {
@@ -1121,12 +1130,53 @@ impl CanvasPlayer {
 
     // whether anything shows the canvas right now, the decoder rests while hidden
     pub fn set_visible(&self, on: bool) {
+        if on {
+            self.hibernate_now.store(false, Ordering::Relaxed);
+        }
         self.visible.store(on, Ordering::Relaxed);
     }
 
     // whether the soft copy behind the player is wanted, no frame spends time on it while off
     pub fn set_background(&self, on: bool) {
         self.background.store(on, Ordering::Relaxed);
+    }
+
+    // drops gpu textures and cpu frame buffers right away when entering the background
+    pub fn release_gpu(&mut self, renderer: &mut Renderer) {
+        self.visible.store(false, Ordering::Relaxed);
+        self.background.store(false, Ordering::Relaxed);
+        self.hibernate_now.store(true, Ordering::Relaxed);
+        if let Some(id) = self.texture.take() {
+            renderer.remove_image(id);
+        }
+        if let Some(id) = self.bg_texture.take() {
+            renderer.remove_image(id);
+        }
+        if let Ok(mut s) = self.latest.lock() {
+            s.clear();
+        }
+        if let Ok(mut s) = self.latest_bg.lock() {
+            s.clear();
+        }
+    }
+
+    // stops decoding immediately and hands back any texture ids so the renderer can destroy them later
+    pub fn stop_and_take_textures(&mut self) -> Vec<ImageId> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut s) = self.latest.lock() {
+            s.clear();
+        }
+        if let Ok(mut s) = self.latest_bg.lock() {
+            s.clear();
+        }
+        let mut out = Vec::new();
+        if let Some(id) = self.texture.take() {
+            out.push(id);
+        }
+        if let Some(id) = self.bg_texture.take() {
+            out.push(id);
+        }
+        out
     }
 
     // uploads any newly decoded frame into the single reused gpu texture and recycles the cpu buffer
@@ -1165,6 +1215,12 @@ impl CanvasPlayer {
 
     pub fn dispose(mut self, renderer: &mut Renderer) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut s) = self.latest.lock() {
+            s.clear();
+        }
+        if let Ok(mut s) = self.latest_bg.lock() {
+            s.clear();
+        }
         if let Some(id) = self.texture.take() {
             renderer.remove_image(id);
         }
@@ -1187,31 +1243,53 @@ fn run_pure_h264(
     height: u32,
     stop: &AtomicBool,
     visible: &AtomicBool,
+    hibernate_now: &AtomicBool,
     wants_bg: &AtomicBool,
     frames: &Mutex<FrameSlot>,
     bgs: &Mutex<FrameSlot>,
     wake: &Wake,
 ) {
     let square = width == height;
+    let frame_bytes = (width * height * 4) as usize;
+    let bg_bytes = if square { (BG_SIZE * BG_SIZE * 4) as usize } else { 0 };
     let frame_time = decoder.frame_time();
     let mut scaler = YuvScaler::default();
     let mut blur = SoftBlur::new(BG_SIZE as usize);
-    let mut buf = vec![0u8; (width * height * 4) as usize];
-    let mut bg_buf = if square { vec![0u8; (BG_SIZE * BG_SIZE * 4) as usize] } else { Vec::new() };
+    let mut buf = vec![0u8; frame_bytes];
+    let mut bg_buf = vec![0u8; bg_bytes];
     let mut bg_tick = 0u32;
     let mut hidden_since: Option<Instant> = None;
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
             let since = *hidden_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= HIBERNATE_AFTER {
+            if hibernate_now.load(Ordering::Relaxed) || since.elapsed() >= HIBERNATE_AFTER {
                 decoder.hibernate();
+                if !buf.is_empty() {
+                    buf = Vec::new();
+                }
+                if !bg_buf.is_empty() {
+                    bg_buf = Vec::new();
+                }
+                scaler = YuvScaler::default();
+                if let Ok(mut slot) = frames.lock() {
+                    slot.clear();
+                }
+                if let Ok(mut slot) = bgs.lock() {
+                    slot.clear();
+                }
             }
             std::thread::sleep(Duration::from_millis(120));
             due = Instant::now();
             continue;
         }
         hidden_since = None;
+        if buf.len() != frame_bytes {
+            buf.resize(frame_bytes, 0);
+        }
+        if square && bg_buf.len() != bg_bytes {
+            bg_buf.resize(bg_bytes, 0);
+        }
         let Some(frame) = decoder.next_frame() else { break };
         scaler.convert(&frame, width, height, &mut buf);
         if square && wants_bg.load(Ordering::Relaxed) {
@@ -1246,41 +1324,81 @@ fn run_ffmpeg_pipe(
     height: u32,
     stop: &AtomicBool,
     visible: &AtomicBool,
+    hibernate_now: &AtomicBool,
     wants_bg: &AtomicBool,
     frames: &Mutex<FrameSlot>,
     bgs: &Mutex<FrameSlot>,
     wake: &Wake,
 ) {
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, ChildStdout, Command, Stdio};
     let Some(ffmpeg) = ffmpeg() else { return };
-    let Ok(mut child) = quiet(Command::new(ffmpeg))
-        .args(["-loglevel", "error", "-stream_loop", "-1", "-i"])
-        .arg(clip_path)
-        .args(["-an", "-vf", &format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=24"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let Some(mut out) = child.stdout.take() else {
-        let _ = child.kill();
-        return;
+    let spawn_pipe = || -> Option<(Child, ChildStdout)> {
+        let mut child = quiet(Command::new(ffmpeg))
+            .args(["-loglevel", "error", "-stream_loop", "-1", "-i"])
+            .arg(clip_path)
+            .args(["-an", "-vf", &format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps=24"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let Some(out) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        Some((child, out))
     };
     let square = width == height;
+    let frame_bytes = (width * height * 4) as usize;
+    let bg_bytes = if square { (BG_SIZE * BG_SIZE * 4) as usize } else { 0 };
     let mut blur = SoftBlur::new(BG_SIZE as usize);
-    let mut buf = vec![0u8; (width * height * 4) as usize];
-    let mut bg_buf = if square { vec![0u8; (BG_SIZE * BG_SIZE * 4) as usize] } else { Vec::new() };
+    let mut buf = Vec::new();
+    let mut bg_buf = Vec::new();
+    let mut pipe: Option<(Child, ChildStdout)> = None;
     let mut bg_tick = 0u32;
+    let mut hidden_since: Option<Instant> = None;
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
+            let since = *hidden_since.get_or_insert_with(Instant::now);
+            if hibernate_now.load(Ordering::Relaxed) || since.elapsed() >= HIBERNATE_AFTER {
+                if let Some((mut child, _)) = pipe.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                if !buf.is_empty() {
+                    buf = Vec::new();
+                }
+                if !bg_buf.is_empty() {
+                    bg_buf = Vec::new();
+                }
+                if let Ok(mut slot) = frames.lock() {
+                    slot.clear();
+                }
+                if let Ok(mut slot) = bgs.lock() {
+                    slot.clear();
+                }
+            }
             std::thread::sleep(Duration::from_millis(120));
             due = Instant::now();
             continue;
         }
+        hidden_since = None;
+        if pipe.is_none() {
+            pipe = spawn_pipe();
+            if pipe.is_none() {
+                break;
+            }
+        }
+        if buf.len() != frame_bytes {
+            buf.resize(frame_bytes, 0);
+        }
+        if square && bg_buf.len() != bg_bytes {
+            bg_buf.resize(bg_bytes, 0);
+        }
+        let Some((_, out)) = pipe.as_mut() else { break };
         if out.read_exact(&mut buf).is_err() {
             break;
         }
@@ -1305,8 +1423,10 @@ fn run_ffmpeg_pipe(
             due = now;
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Some((mut child, _)) = pipe.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 // reusable scratch buffers for downsampling and box blurring animated covers with zero per frame heap allocations

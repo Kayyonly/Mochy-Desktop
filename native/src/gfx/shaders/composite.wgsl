@@ -52,7 +52,8 @@ fn sd_round_box(p: vec2<f32>, half: vec2<f32>, r4: vec4<f32>) -> f32 {
 }
 
 fn to_linear(c: vec3<f32>) -> vec3<f32> {
-    return select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
+    let s = max(c, vec3(0.0));
+    return select(pow((s + 0.055) / 1.055, vec3(2.4)), s / 12.92, s <= vec3(0.04045));
 }
 
 @fragment
@@ -102,12 +103,13 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     return c;
 }
 
-// fast full-frame copy into the window surface with no sdf, mask, saturation, or dither branches
+// copies the frame into the window as opaque output so wayland compositors never blend behind it
 @fragment
 fn fs_present(in: VOut) -> @location(0) vec4<f32> {
-    var c = textureSampleLevel(tex, samp, in.p / params.tex.xy, 0.0);
+    let c = textureSampleLevel(tex, samp, in.p / params.tex.xy, 0.0);
+    var rgb = clamp(c.rgb, vec3(0.0), vec3(1.0));
     if (params.adjust.z > 0.5) {
-        c = vec4(to_linear(c.rgb / max(c.a, 1e-4)) * c.a, c.a);
+        rgb = to_linear(rgb);
     }
-    return c;
+    return vec4(rgb, 1.0);
 }

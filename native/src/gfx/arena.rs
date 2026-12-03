@@ -49,6 +49,9 @@ impl Arena {
     pub fn upload(&mut self, gpu: &Gpu, layout: &wgpu::BindGroupLayout) {
         let needed = self.data.len() as u64 + self.largest_window.next_multiple_of(16);
         if needed > self.capacity || self.buffer.is_none() {
+            if let Some(old) = self.buffer.take() {
+                old.destroy();
+            }
             self.capacity = needed.next_power_of_two().max(64 * 1024);
             let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("arena"),
@@ -63,6 +66,19 @@ impl Arena {
         if let Some(buffer) = &self.buffer {
             gpu.queue.write_buffer(buffer, 0, &self.data);
         }
+    }
+
+    // frees the uniform buffer while hidden and lets the next frame rebuild it on demand
+    pub fn trim_background(&mut self) {
+        if let Some(old) = self.buffer.take() {
+            old.destroy();
+        }
+        self.bind = None;
+        self.data.clear();
+        self.data.shrink_to_fit();
+        self.capacity = 0;
+        self.largest_window = PARAMS_SIZE;
+        self.generation += 1;
     }
 
     // a bind group that looks at size bytes from whatever offset a draw passes in

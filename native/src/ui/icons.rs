@@ -36,6 +36,13 @@ impl Icons {
         Self { trees: RefCell::new(HashMap::with_capacity(SOURCES.len())) }
     }
 
+    // drops parsed svg trees while hidden so they only sit in memory when drawn again
+    pub fn trim_background(&self) {
+        let mut trees = self.trees.borrow_mut();
+        trees.clear();
+        trees.shrink_to_fit();
+    }
+
     // draws the icon fitted inside rect (scene units), keeping its shape, in color
     pub fn draw(&self, scene: &mut Scene, text: &mut TextSystem, name: &str, rect: Rect, color: Color) {
         let s = scene.scale();

@@ -225,6 +225,8 @@ impl TextSystem {
                 self.masks.clear();
                 self.mask_alloc.clear();
                 self.color_alloc.clear();
+                self.uploads.clear();
+                self.swash = SwashCache::new();
                 true
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -322,13 +324,19 @@ impl TextSystem {
         self.layouts.len()
     }
 
-    pub(crate) fn end_frame(&mut self) {
+    pub fn has_cached_layouts(&self) -> bool {
+        !self.layouts.is_empty() || !self.measures.is_empty() || !self.min_widths.is_empty()
+    }
+
+    // sweeps idle text caches on timers too so quiet windows let go of old shapes
+    pub fn sweep_idle(&mut self) -> bool {
         let now = Instant::now();
         self.now = now;
         if now.saturating_duration_since(self.last_sweep) < LAYOUT_SWEEP_EVERY && self.layouts.len() <= MAX_CACHED_LAYOUTS {
-            return;
+            return false;
         }
         self.last_sweep = now;
+        let before = self.layouts.len() + self.measures.len() + self.min_widths.len();
         self.layouts.retain(|_, l| now.saturating_duration_since(l.last_used) < LAYOUT_IDLE_AGE);
         self.measures.retain(|_, m| now.saturating_duration_since(m.last_used) < LAYOUT_IDLE_AGE);
         self.min_widths.retain(|_, m| now.saturating_duration_since(m.last_used) < LAYOUT_IDLE_AGE);
@@ -341,6 +349,44 @@ impl TextSystem {
         if self.min_widths.len() > MAX_CACHED_LAYOUTS * 2 {
             self.min_widths.clear();
         }
+        if self.layouts.is_empty() {
+            self.layouts.shrink_to_fit();
+        }
+        if self.measures.is_empty() {
+            self.measures.shrink_to_fit();
+        }
+        if self.min_widths.is_empty() {
+            self.min_widths.shrink_to_fit();
+        }
+        self.layouts.len() + self.measures.len() + self.min_widths.len() != before
+    }
+
+    // clears shaped caches while unfocused without dropping glyphs already in the atlas
+    pub fn trim_soft(&mut self) {
+        self.layouts.clear();
+        self.layouts.shrink_to_fit();
+        self.measures.clear();
+        self.measures.shrink_to_fit();
+        self.min_widths.clear();
+        self.min_widths.shrink_to_fit();
+        self.swash = SwashCache::new();
+    }
+
+    // drops all cached shapes and rasterizer buffers while hidden so text memory stays tiny
+    pub fn trim_background(&mut self) {
+        self.trim_soft();
+        self.glyphs.clear();
+        self.glyphs.shrink_to_fit();
+        self.masks.clear();
+        self.masks.shrink_to_fit();
+        self.mask_alloc.clear();
+        self.color_alloc.clear();
+        self.uploads.clear();
+        self.uploads.shrink_to_fit();
+    }
+
+    pub(crate) fn end_frame(&mut self) {
+        let _ = self.sweep_idle();
     }
 
     // measures text without building a placed-glyph vec, so layout probes stay light

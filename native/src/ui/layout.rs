@@ -392,6 +392,13 @@ impl Default for Engine {
 }
 
 impl Engine {
+    // replaces the taffy tree while hidden so its internal slabs go back to the allocator
+    pub fn trim_background(&mut self) {
+        let mut tree = TaffyTree::new();
+        tree.disable_rounding();
+        self.tree = tree;
+    }
+
     // lays root out to fill rect and paints it, recording what can be hovered, clicked and scrolled
     pub fn run(&mut self, mut root: El<'_>, rect: Rect, p: &mut Painter<'_>, hits: &mut Vec<Hit>, scrolls: &mut HashMap<Id, Scroll>) {
         self.tree.clear();

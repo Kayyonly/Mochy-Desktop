@@ -1129,10 +1129,16 @@ impl InnerTube {
                 continue;
             }
             info.patched_init = patched_init;
-            self.stream_cache
-                .write()
-                .await
-                .insert(video_id.to_string(), info.clone());
+            // prune expired links and cap the cache so long sessions never pile up stream entries
+            let mut cache = self.stream_cache.write().await;
+            cache.retain(|_, v| v.expires_at_unix > now_unix);
+            while cache.len() >= 48 {
+                let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.expires_at_unix).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                cache.remove(&oldest);
+            }
+            cache.insert(video_id.to_string(), info.clone());
             return Ok(info);
         }
 

@@ -398,6 +398,9 @@ pub async fn load(innertube: &InnerTube, song: &SongItem, on_update: impl Fn(Son
             if let Ok(page) = innertube.artist(aid).await {
                 if let Some(url) = page.artist.thumbnail.filter(|u| !u.is_empty()) {
                     if let Ok(mut m) = AVATAR_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                        if m.len() >= 256 {
+                            m.clear();
+                        }
                         m.insert(aid.clone(), url.clone());
                     }
                     fetched.push((aid.clone(), url));

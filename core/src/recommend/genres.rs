@@ -55,7 +55,11 @@ impl ArtistGenres {
             return known.clone();
         }
         let genre = ask_itunes(http, name).await;
-        self.known.lock().await.insert(key, genre.clone());
+        let mut known = self.known.lock().await;
+        if known.len() >= 256 {
+            known.clear();
+        }
+        known.insert(key, genre.clone());
         genre
     }
 }

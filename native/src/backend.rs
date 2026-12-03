@@ -1546,19 +1546,10 @@ async fn linked_or_local(innertube: &Arc<InnerTube>, link: &LinkHub, local: &Loc
         return Some(Err("Couldn't find this song's file on this computer any more.".into()));
     };
     let ext = Path::new(&track.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_uppercase();
-    let file_size = std::fs::metadata(&track.path).ok().map(|m| m.len());
-    let buffer = StreamBuffer::new();
-    let fill = buffer.clone();
-    tokio::spawn(async move {
-        match tokio::fs::read(&track.path).await {
-            Ok(bytes) => {
-                fill.set_total(bytes.len() as u64);
-                fill.push(&bytes);
-                fill.finish(true);
-            }
-            Err(_) => fill.finish(false),
-        }
-    });
+    let Some(buffer) = StreamBuffer::from_file(PathBuf::from(&track.path)) else {
+        return Some(Err("Couldn't find this song's file on this computer any more.".into()));
+    };
+    let file_size = Some(buffer.len());
     let meta = StreamMeta {
         provider: "Local file".into(),
         codec: if ext.is_empty() { "FILE".into() } else { ext },

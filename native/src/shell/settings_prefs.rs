@@ -127,6 +127,7 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Distance blur", keywords: "lyrics blur", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "High quality bloom", keywords: "glow bloom lyrics", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Data saver", keywords: "bandwidth low", cat: Category::Behavior, sub: None },
+    SearchEntry { title: "Background restriction", keywords: "background ram memory battery sleep light low power", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Hide explicit songs", keywords: "explicit filter home", cat: Category::Behavior, sub: None },
     //some olaceholder for corner sadius
     SearchEntry { title: "not working but here is a ghost thing", keywords: "corner radius artwork", cat: Category::Appearance, sub: None },
@@ -350,6 +351,11 @@ pub(crate) fn canvas_background_enabled(s: &AppSettings) -> bool {
 
 pub(crate) fn auto_update_check(s: &AppSettings) -> bool {
     pref_bool(s, &["updates", "autoCheck"], true)
+}
+
+// frees gpu and memory while the window sits hidden or unfocused in the background
+pub(crate) fn background_restriction_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["behavior", "backgroundRestriction"], true)
 }
 
 pub(crate) fn search_matches(query: &str) -> Vec<&'static SearchEntry> {

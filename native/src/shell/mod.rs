@@ -88,6 +88,12 @@ pub struct Shell {
     pub fullscreen: bool,
     // the window is covered or minimised, so nothing on screen needs moving pictures
     hidden: bool,
+    // background restriction is active so decorative animations and decoders rest until the window is back
+    restricted: bool,
+    // a track changed while hidden or restricted, so lyrics and animated covers load when the window comes back
+    bg_media_pending: bool,
+    // gpu texture ids retired while the renderer was not in scope
+    retired_images: Vec<crate::gfx::ImageId>,
     // the pane's tab while it slides shut, so its content doesn't vanish halfway out
     shown_pane: PaneTab,
     // the song playing (or loading), what's queued around it, and where it sits in that queue
@@ -265,6 +271,9 @@ impl Shell {
             maximized: false,
             fullscreen: false,
             hidden: false,
+            restricted: false,
+            bg_media_pending: false,
+            retired_images: Vec::new(),
             shown_pane: PaneTab::Lyrics,
             current: None,
             queue: Vec::new(),
@@ -434,6 +443,10 @@ impl Shell {
     }
 
     fn pump_budget(&mut self, gpu: &Gpu, renderer: &mut Renderer, max_uploads: usize) {
+        for id in self.retired_images.drain(..) {
+            renderer.remove_image(id);
+        }
+        self.onboarding.sync_resources(gpu, renderer);
         // compile the full player's warp and lyrics bloom shaders only once they're actually needed
         if self.warp.is_none() && (self.full_open || self.full_progress.is_some()) {
             if let Ok(shader) = renderer.shader(gpu, include_str!("../shaders/warp.agsl")) {
@@ -512,7 +525,7 @@ impl Shell {
                 self.artist_canvas_image = None;
             }
         } else if let Some(c) = self.artist_canvas.as_mut() {
-            let visible = !self.hidden && !self.full_open && self.route.is_none() && self.artist_banner_visible;
+            let visible = !self.hidden && !self.restricted && !self.full_open && self.route.is_none() && self.artist_banner_visible;
             c.set_visible(visible);
             if visible {
                 self.artist_canvas_image = c.upload(gpu, renderer);
@@ -536,7 +549,7 @@ impl Shell {
                 self.yt_ambient.reset();
             }
         } else if let Some(yt) = self.yt_video.as_mut() {
-            let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden;
+            let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden && !self.restricted;
             yt.sync_clock(yt_pos, yt_paused);
             yt.set_visible(showing);
             if showing {
@@ -557,7 +570,7 @@ impl Shell {
             }
         } else if let Some(canvas) = self.canvas.as_mut() {
             // rest the animated cover while a youtube video is actively drawing frames over it
-            let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden && self.yt_video_image.is_none();
+            let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden && !self.restricted && self.yt_video_image.is_none();
             let behind = settings_prefs::canvas_background_enabled(&self.settings);
             canvas.set_visible(showing);
             canvas.set_background(showing && behind);
@@ -576,8 +589,11 @@ impl Shell {
                 self.col_canvas_image = None;
             }
         } else if let Some(c) = self.col_canvas.as_mut() {
-            c.set_visible(!self.hidden);
-            self.col_canvas_image = c.upload(gpu, renderer);
+            let visible = !self.hidden && !self.restricted;
+            c.set_visible(visible);
+            if visible {
+                self.col_canvas_image = c.upload(gpu, renderer);
+            }
         }
         self.take_side_replies();
     }
@@ -596,7 +612,15 @@ impl Shell {
                 eprintln!("home feed failed: {e}");
                 self.home.set_feed(Feed::Failed);
             }
-            Reply::Image { key, pixels } => self.pending_images.push_back((key, pixels)),
+            Reply::Image { key, pixels } => {
+                // drop decoded bitmaps that land while hidden so pending images never pile up in ram
+                if !self.hidden {
+                    while self.pending_images.len() >= 64 {
+                        self.pending_images.pop_front();
+                    }
+                    self.pending_images.push_back((key, pixels));
+                }
+            }
             Reply::Lyrics { song_id, lyrics, picked } => {
                 if self.current.as_ref().is_some_and(|s| s.id == song_id) {
                     self.lyrics = lyrics.map_or(LyricsState::Missing, LyricsState::Found);
@@ -678,7 +702,11 @@ impl Shell {
                 }
             }
             Reply::SongAbout { song_id, about } => self.song_about.accept(&song_id, about),
-            gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => self.deferred.push(gpu),
+            gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => {
+                // keep only the newest pending gpu reply of each kind while hidden
+                self.deferred.retain(|prev| std::mem::discriminant(prev) != std::mem::discriminant(&gpu));
+                self.deferred.push(gpu);
+            }
         }
     }
 
@@ -736,21 +764,133 @@ impl Shell {
     // the window was covered, minimised or shown again, and animated covers rest while nobody can see them
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
-        for canvas in [self.canvas.as_ref(), self.col_canvas.as_ref(), self.artist_canvas.as_ref()].into_iter().flatten() {
-            canvas.set_visible(!hidden);
-        }
-        if let Some(yt) = self.yt_video.as_ref() {
-            yt.set_visible(!hidden);
+        if hidden {
+            self.pause_decoders();
+        } else if !self.restricted {
+            self.resume_foreground_media();
         }
     }
 
-    // whether hidden window ticks are needed at all, only while there's a song to look after
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn is_restricted(&self) -> bool {
+        self.restricted
+    }
+
+    pub fn background_restriction(&self) -> bool {
+        settings_prefs::background_restriction_enabled(&self.settings)
+    }
+
+    pub fn has_cached_images(&self) -> bool {
+        self.images.has_ready() || !self.retired_images.is_empty()
+    }
+
+    // sweeps expired cover textures and retired video textures while idle
+    pub fn sweep_idle(&mut self, renderer: &mut Renderer) -> bool {
+        let mut freed = false;
+        for id in self.retired_images.drain(..) {
+            renderer.remove_image(id);
+            freed = true;
+        }
+        freed |= self.images.sweep(renderer);
+        freed
+    }
+
+    pub fn set_restricted(&mut self, restricted: bool) {
+        self.restricted = restricted;
+        if restricted {
+            self.pause_decoders();
+        } else if !self.hidden {
+            self.resume_foreground_media();
+        }
+    }
+
+    // frees cover textures, video buffers and the japanese dictionary when hidden so background ram stays tiny
+    pub fn enter_background(&mut self, renderer: &mut Renderer) {
+        self.hidden = true;
+        self.restricted = true;
+        self.release_video_gpu(renderer);
+        self.pending_images.clear();
+        self.pending_images.shrink_to_fit();
+        self.images.trim_background(renderer);
+        romanize::unload_dictionary();
+    }
+
+    // trims video decoders, offscreen covers and the dictionary while unfocused so the app stays light behind other windows
+    pub fn trim_unfocused(&mut self, renderer: &mut Renderer) {
+        self.restricted = true;
+        self.release_video_gpu(renderer);
+        self.images.trim_offscreen(renderer, Duration::from_secs(5));
+        romanize::unload_dictionary();
+    }
+
+    fn pause_decoders(&self) {
+        for canvas in [self.canvas.as_ref(), self.col_canvas.as_ref(), self.artist_canvas.as_ref()].into_iter().flatten() {
+            canvas.set_visible(false);
+        }
+        if let Some(yt) = self.yt_video.as_ref() {
+            yt.set_visible(false);
+        }
+    }
+
+    fn release_video_gpu(&mut self, renderer: &mut Renderer) {
+        for id in self.retired_images.drain(..) {
+            renderer.remove_image(id);
+        }
+        if let Some(c) = self.canvas.as_mut() {
+            c.release_gpu(renderer);
+        }
+        if let Some(c) = self.col_canvas.as_mut() {
+            c.release_gpu(renderer);
+        }
+        if let Some(c) = self.artist_canvas.as_mut() {
+            c.release_gpu(renderer);
+        }
+        if let Some(yt) = self.yt_video.as_mut() {
+            yt.release_gpu(renderer);
+        }
+        self.canvas_image = None;
+        self.canvas_bg = None;
+        self.col_canvas_image = None;
+        self.artist_canvas_image = None;
+        self.yt_video_image = None;
+    }
+
+    // fetches lyrics and animated media skipped while a track changed in the background
+    fn resume_foreground_media(&mut self) {
+        if !std::mem::take(&mut self.bg_media_pending) {
+            return;
+        }
+        let Some(song) = self.current.clone() else { return };
+        if matches!(self.lyrics, LyricsState::Nothing) {
+            self.lyrics = LyricsState::Finding;
+            self.backend.lyrics(song.clone(), crate::backend::LyricsPick::Usual);
+        }
+        let hq = settings_prefs::canvas_high_quality(&self.settings);
+        if settings_prefs::animated_covers_enabled(&self.settings) && self.canvas.as_ref().is_none_or(|c| c.song_id() != song.id) {
+            self.backend.canvas(song.clone(), hq);
+        }
+        if settings_prefs::yt_video_enabled(&self.settings) && self.yt_video.as_ref().is_none_or(|v| v.song_id() != song.id) {
+            self.backend.video_stream(song, hq);
+        }
+    }
+
+    // whether hidden window ticks are needed at all, only while there's a song or timer to look after
     pub fn needs_background(&self) -> bool {
-        self.current.is_some() || self.play.want_now.is_some()
+        self.current.is_some() || self.play.want_now.is_some() || self.sleep_timer.is_running()
     }
 
     // how long the event loop can sleep before the next frame, zero for live animations, a timer for slow ticks, none when idle
     pub fn next_wakeup(&self, ui: &Ui, viewport_h: f32, time: f32) -> Option<Duration> {
+        if self.restricted {
+            // while unfocused with background restriction on, skip decorative animations and tick slowly only when playing
+            if self.playing() || self.sleep_timer.is_running() || self.toast.is_some() {
+                return Some(Duration::from_secs(1));
+            }
+            return None;
+        }
         if self.onboarding.active() || !self.pending_images.is_empty() || self.full_progress.is_some() {
             return Some(Duration::ZERO);
         }

@@ -209,8 +209,10 @@ impl Renderer {
         let glyph_mask = owned_texture(gpu, &pipes, text.mask_size(), text.mask_size(), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST);
         let glyph_color = owned_texture(gpu, &pipes, text.color_size(), text.color_size(), LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
         let blank = owned_texture(gpu, &pipes, 1, 1, LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
-        // metal creates a new command buffer per render pass in wgpu, and queuing many uncommitted buffers leaks driver memory on amd gpus
-        let split_passes = gpu.adapter.get_info().backend == wgpu::Backend::Metal;
+        let info = gpu.adapter.get_info();
+        // only amd metal drivers leak uncommitted passes, apple silicon shares ram and bloats when every pass submits alone
+        let split_passes = info.backend == wgpu::Backend::Metal
+            && (info.vendor == 0x1002 || info.name.contains("AMD") || info.name.contains("Radeon"));
         Self {
             arena: Arena::new(gpu),
             pipes,
@@ -267,9 +269,69 @@ impl Renderer {
 
     pub fn remove_image(&mut self, id: ImageId) {
         if let Some(slot) = self.images.get_mut(id.0 as usize) {
-            *slot = None;
+            if let Some(old) = slot.take() {
+                old.texture.destroy();
+            }
+            while self.images.last().is_some_and(Option::is_none) {
+                self.images.pop();
+            }
             self.input_binds.clear();
         }
+    }
+
+    pub fn has_idle_pool(&self) -> bool {
+        self.pool.has_items()
+    }
+
+    // sweeps expired offscreen textures even while no frames are drawing so idle windows give back vram
+    pub fn sweep_idle(&mut self, gpu: &Gpu) -> bool {
+        let freed = self.pool.sweep_idle();
+        if freed {
+            self.input_binds.clear();
+            self.input_binds_gen = self.pool.generation;
+            with_metal_pool(|| {
+                let _ = gpu.device.poll(wgpu::PollType::Poll);
+            });
+        }
+        freed
+    }
+
+    // releases transient blur and layer textures while unfocused without dropping the main window frame
+    pub fn clear_pool(&mut self, gpu: &Gpu) {
+        self.pool.clear();
+        self.input_binds.clear();
+        self.input_binds_gen = self.pool.generation;
+        with_metal_pool(|| {
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        });
+    }
+
+    // frees offscreen targets and staging buffers while hidden so metal, dx12 and vulkan return ram right away
+    pub fn trim_background(&mut self, gpu: &Gpu) {
+        self.pool.clear();
+        if let Some(old) = self.root.take() {
+            old.texture.destroy();
+        }
+        if let Some(old) = self.quad_buffer.take() {
+            old.destroy();
+        }
+        self.arena.trim_background();
+        self.input_binds.clear();
+        self.input_binds.shrink_to_fit();
+        self.input_binds_gen = self.pool.generation;
+        self.runtime_binds.clear();
+        self.runtime_binds.shrink_to_fit();
+        self.passes.clear();
+        self.passes.shrink_to_fit();
+        self.draws.clear();
+        self.draws.shrink_to_fit();
+        while self.images.last().is_some_and(Option::is_none) {
+            self.images.pop();
+        }
+        self.images.shrink_to_fit();
+        with_metal_pool(|| {
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        });
     }
 
     // updates an existing premultiplied rgba image in place (used by animated cover frames so zero textures are reallocated)
@@ -303,7 +365,7 @@ impl Renderer {
         text: &mut TextSystem,
         width: u32,
         height: u32,
-        present: Option<(&wgpu::TextureView, wgpu::TextureFormat)>,
+        present: Option<(&wgpu::TextureView, wgpu::TextureFormat, wgpu::SurfaceColorSpace)>,
     ) {
         // drain metal autoreleased command encoders every frame on macos so driver resource managers never accumulate
         with_metal_pool(|| self.render_inner(gpu, scene, text, width, height, present));
@@ -316,7 +378,7 @@ impl Renderer {
         text: &mut TextSystem,
         width: u32,
         height: u32,
-        present: Option<(&wgpu::TextureView, wgpu::TextureFormat)>,
+        present: Option<(&wgpu::TextureView, wgpu::TextureFormat, wgpu::SurfaceColorSpace)>,
     ) {
         scene.finish();
         let t0 = std::time::Instant::now();
@@ -324,7 +386,7 @@ impl Renderer {
         self.flush_glyphs(gpu, text);
         self.upload_quads(gpu, scene);
         self.plan(gpu, scene);
-        let present_params = present.map(|(_, format)| self.push_present(format));
+        let present_params = present.map(|(_, format, color_space)| self.push_present(format, color_space));
         self.arena.upload(gpu, &self.pipes.params_layout);
         self.prepare_runtime_binds(gpu);
         let t1 = std::time::Instant::now();
@@ -333,7 +395,7 @@ impl Renderer {
             let (count, enc_us, sub_us) = self.encode_and_submit_split(gpu);
             let mut sub_us = sub_us;
             let mut enc_us = enc_us;
-            if let (Some((view, format)), Some(params)) = (present, present_params) {
+            if let (Some((view, format, _)), Some(params)) = (present, present_params) {
                 if self.present.as_ref().is_none_or(|(f, _)| *f != format) {
                     self.present = Some((format, self.pipes.present_pipeline(gpu, format)));
                 }
@@ -349,7 +411,7 @@ impl Renderer {
         } else {
             let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
             let render_passes = self.encode(gpu, &mut encoder);
-            if let (Some((view, format)), Some(params)) = (present, present_params) {
+            if let (Some((view, format, _)), Some(params)) = (present, present_params) {
                 self.encode_present(gpu, &mut encoder, view, format, params);
             }
             let t2 = std::time::Instant::now();
@@ -407,12 +469,18 @@ impl Renderer {
                 out.extend_from_slice(&[un(p[0]), un(p[1]), un(p[2]), p[3]]);
             }
         }
+        drop(data);
+        buffer.unmap();
+        buffer.destroy();
         Some((root.width, root.height, out))
     }
 
     fn ensure_root(&mut self, gpu: &Gpu, width: u32, height: u32) {
         if self.root.as_ref().is_some_and(|r| r.width == width && r.height == height) {
             return;
+        }
+        if let Some(old) = self.root.take() {
+            old.texture.destroy();
         }
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         self.root = Some(owned_texture(gpu, &self.pipes, width, height, LAYER_FORMAT, usage));
@@ -432,6 +500,9 @@ impl Renderer {
             return;
         }
         if self.quad_buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+            if let Some(old) = self.quad_buffer.take() {
+                old.destroy();
+            }
             self.quad_buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("quads"),
                 size: (bytes.len() as u64).next_power_of_two().max(64 * 1024),
@@ -891,7 +962,7 @@ impl Renderer {
         self.draw(target.tex, Draw::Fx { pipe, params, src: img.tex });
     }
 
-    fn push_present(&mut self, format: wgpu::TextureFormat) -> u32 {
+    fn push_present(&mut self, format: wgpu::TextureFormat, color_space: wgpu::SurfaceColorSpace) -> u32 {
         let (w, h) = self.root.as_ref().map(|r| (r.width as f32, r.height as f32)).unwrap_or((1.0, 1.0));
         let params = CompositeParams {
             dst: [0.0, 0.0, w, h],
@@ -903,8 +974,8 @@ impl Renderer {
             tint: [0.0; 4],
             mask: [0.0; 4],
             mask_alpha: [1.0, 1.0, 0.0, 0.0],
-            // an srgb surface would encode our already-srgb colours a second time, so hand it linear light
-            adjust: [1.0, 1.0, format.is_srgb() as u8 as f32, 0.0],
+            // convert to linear only when the surface applies srgb encoding or expects linear scrgb
+            adjust: [1.0, 1.0, present_needs_linear(format, color_space) as u8 as f32, 0.0],
         };
         self.arena.push(&params)
     }
@@ -1209,4 +1280,11 @@ fn write_pixels(gpu: &Gpu, texture: &wgpu::Texture, x: u32, y: u32, w: u32, h: u
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
+}
+
+// srgb views and linear scrgb surfaces both expect linear light from our already srgb root texture
+pub(crate) fn present_needs_linear(format: wgpu::TextureFormat, color_space: wgpu::SurfaceColorSpace) -> bool {
+    format.is_srgb()
+        || color_space == wgpu::SurfaceColorSpace::ExtendedSrgbLinear
+        || (color_space == wgpu::SurfaceColorSpace::Auto && format == wgpu::TextureFormat::Rgba16Float)
 }

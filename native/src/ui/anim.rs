@@ -115,6 +115,11 @@ impl Anims {
     pub fn end_frame(&mut self) {
         self.tweens.retain(|_, t| std::mem::take(&mut t.seen));
     }
+
+    pub fn trim_background(&mut self) {
+        self.tweens.clear();
+        self.tweens.shrink_to_fit();
+    }
 }
 
 // css cubic-bezier(x1, y1, x2, y2) at progress x, with newton steps on x(t) then y(t)

@@ -262,20 +262,34 @@ impl Shell {
 
     // everything that follows a new song, whether it was picked or the speaker moved on to it by itself
     fn begin_song(&mut self, song: SongItem) {
+        // stop the old song's video decoders right away so background track skips never leave worker threads running
+        if let Some(mut old) = self.canvas.take() {
+            self.retired_images.extend(old.stop_and_take_textures());
+        }
+        if let Some(mut old) = self.yt_video.take() {
+            self.retired_images.extend(old.stop_and_take_textures());
+        }
         self.canvas_image = None;
         self.canvas_bg = None;
         self.yt_video_image = None;
         self.yt_ambient.reset();
-        self.backend.lyrics(song.clone(), crate::backend::LyricsPick::Usual);
-        let hq = canvas_high_quality(&self.settings);
-        if animated_covers_enabled(&self.settings) {
-            self.backend.canvas(song.clone(), hq);
-        }
-        if yt_video_enabled(&self.settings) {
-            self.backend.video_stream(song.clone(), hq);
+        if self.hidden || self.restricted {
+            // defer lyrics and video fetches until the window comes back so background playback stays tiny
+            self.lyrics = LyricsState::Nothing;
+            self.bg_media_pending = true;
+        } else {
+            self.bg_media_pending = false;
+            self.backend.lyrics(song.clone(), crate::backend::LyricsPick::Usual);
+            let hq = canvas_high_quality(&self.settings);
+            if animated_covers_enabled(&self.settings) {
+                self.backend.canvas(song.clone(), hq);
+            }
+            if yt_video_enabled(&self.settings) {
+                self.backend.video_stream(song.clone(), hq);
+            }
+            self.lyrics = LyricsState::Finding;
         }
         self.backend.record_play(song.clone());
-        self.lyrics = LyricsState::Finding;
         self.lyrics_source = None;
         if let Some((done, started, heard)) = self.integrations.take_listen() {
             self.backend.record_listen(done, started, heard);

@@ -10,9 +10,10 @@ const PIXEL_STEP: f32 = 32.0;
 
 // a cover nobody drew for this long goes back to the gpu, measured in real time so idle views still free textures
 const IDLE_AGE: Duration = Duration::from_secs(45);
+const LOADING_TTL: Duration = Duration::from_secs(45);
 const FAILED_TTL: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(2);
-const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 2048;
 const MAX_META_ENTRIES: usize = 512;
 
@@ -94,7 +95,7 @@ fn cache_key(pw: u32, ph: u32, kind: Copy, url: &str) -> CacheKey {
 }
 
 enum Slot {
-    Loading,
+    Loading { at: Instant },
     Ready { id: ImageId, width: u32, height: u32, bytes: usize, used: Instant },
     Failed { at: Instant },
 }
@@ -163,7 +164,7 @@ impl Images {
             }
             Some(_) => None,
             None => {
-                self.slots.insert(key, Slot::Loading);
+                self.slots.insert(key, Slot::Loading { at: Instant::now() });
                 let fetch_url = if kind.fit() { url.to_string() } else { sized_cover(url, pw.max(ph).max(96)) };
                 backend.image(format!("{}{pw}x{ph} {url}", kind.tag()), fetch_url, pw, ph, kind.blur(), kind.fit());
                 None
@@ -187,7 +188,11 @@ impl Images {
     }
 
     pub fn loading(&self) -> usize {
-        self.slots.values().filter(|s| matches!(s, Slot::Loading)).count()
+        self.slots.values().filter(|s| matches!(s, Slot::Loading { .. })).count()
+    }
+
+    pub fn has_ready(&self) -> bool {
+        self.ready_bytes > 0
     }
 
     pub fn accept(&mut self, gpu: &Gpu, renderer: &mut Renderer, key: String, pixels: Option<Pixels>) {
@@ -229,11 +234,17 @@ impl Images {
     }
 
     pub fn end_frame(&mut self, renderer: &mut Renderer) {
+        let _ = self.sweep(renderer);
+    }
+
+    // sweeps old cover textures on timers as well as after frames so idle views release vram
+    pub fn sweep(&mut self, renderer: &mut Renderer) -> bool {
         let now = Instant::now();
         if self.last_sweep.is_some_and(|at| now.saturating_duration_since(at) < SWEEP_EVERY) {
-            return;
+            return false;
         }
         self.last_sweep = Some(now);
+        let before = self.ready_bytes;
         let ready_bytes = &mut self.ready_bytes;
         self.slots.retain(|_, slot| match slot {
             Slot::Ready { id, bytes, used, .. } if now.saturating_duration_since(*used) >= IDLE_AGE => {
@@ -241,6 +252,7 @@ impl Images {
                 renderer.remove_image(*id);
                 false
             }
+            Slot::Loading { at } if now.saturating_duration_since(*at) >= LOADING_TTL => false,
             Slot::Failed { at } if now.saturating_duration_since(*at) >= FAILED_TTL => false,
             _ => true,
         });
@@ -265,6 +277,37 @@ impl Images {
                 }
             }
         }
+        self.ready_bytes != before
+    }
+
+    // drops offscreen cover textures while unfocused while keeping what is still visible on screen
+    pub fn trim_offscreen(&mut self, renderer: &mut Renderer, keep_recent: Duration) -> bool {
+        let now = Instant::now();
+        let before = self.ready_bytes;
+        let ready_bytes = &mut self.ready_bytes;
+        self.slots.retain(|_, slot| match slot {
+            Slot::Ready { id, bytes, used, .. } if now.saturating_duration_since(*used) >= keep_recent => {
+                *ready_bytes = ready_bytes.saturating_sub(*bytes);
+                renderer.remove_image(*id);
+                false
+            }
+            Slot::Loading { at } if now.saturating_duration_since(*at) >= LOADING_TTL => false,
+            Slot::Failed { .. } => false,
+            _ => true,
+        });
+        self.ready_bytes != before
+    }
+
+    // drops every cached cover texture while hidden so gpu memory goes down to near zero
+    pub fn trim_background(&mut self, renderer: &mut Renderer) {
+        for (_, slot) in self.slots.drain() {
+            if let Slot::Ready { id, .. } = slot {
+                renderer.remove_image(id);
+            }
+        }
+        self.slots.shrink_to_fit();
+        self.ready_bytes = 0;
+        self.last_sweep = None;
     }
 
     // keeps colour metadata bounded while retaining every cover still present in the texture cache

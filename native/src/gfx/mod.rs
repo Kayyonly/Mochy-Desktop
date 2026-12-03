@@ -21,6 +21,8 @@ pub use blur::BlurQuality;
 pub use geom::{Color, Rect};
 #[allow(unused_imports)]
 pub use renderer::{ImageId, Renderer};
+#[cfg(test)]
+pub(crate) use renderer::present_needs_linear;
 #[allow(unused_imports)]
 pub use runtime::{RuntimeShader, ShaderEffect};
 #[allow(unused_imports)]
