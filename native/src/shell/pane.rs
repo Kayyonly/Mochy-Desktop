@@ -26,7 +26,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let tab = shell.shown_pane;
     let header = row()
         .justify_between()
-        .pad(if shell.mac { 16.0 } else { 42.0 }, 14.0, 10.0, 14.0)
+        .pad(if shell.mac || cfg!(target_os = "android") { 16.0 } else { 56.0 }, 14.0, 10.0, 14.0)
         .child(
             row()
                 .gap(3.0)

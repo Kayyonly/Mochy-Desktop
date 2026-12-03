@@ -82,9 +82,10 @@ pub struct Shell {
     pub shuffle: bool,
     pub repeat: bool,
     pub mac: bool,
-    // what the custom window buttons asked the window to do, and whether it's maximised (for the restore glyph)
+    // what the custom window buttons asked the window to do, and whether it's maximised or fullscreen
     pub window_request: Option<WindowRequest>,
     pub maximized: bool,
+    pub fullscreen: bool,
     // the window is covered or minimised, so nothing on screen needs moving pictures
     hidden: bool,
     // the pane's tab while it slides shut, so its content doesn't vanish halfway out
@@ -262,6 +263,7 @@ impl Shell {
             mac: cfg!(target_os = "macos"),
             window_request: None,
             maximized: false,
+            fullscreen: false,
             hidden: false,
             shown_pane: PaneTab::Lyrics,
             current: None,
@@ -1091,6 +1093,8 @@ impl Shell {
             self.backend.link_remote_watch(false);
         } else if self.queue_open {
             self.queue_open = false;
+        } else if self.fullscreen {
+            self.window_request = Some(WindowRequest::ExitFullscreen);
         } else if self.full_open {
             self.full_open = false;
         } else if self.route.is_some() {
@@ -1139,6 +1143,9 @@ impl Shell {
             self.full_open = false;
             self.queue_open = false;
             self.sheet.close();
+        }
+        if ui.clicked(id("fp-fullscreen")) {
+            self.window_request = Some(WindowRequest::ToggleFullscreen);
         }
         if ui.clicked(id("fp-play")) {
             self.toggle_play();

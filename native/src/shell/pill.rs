@@ -112,10 +112,10 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .child(modes)
         .child(progress);
 
-    // narrow windows keep the pill clear of the traffic lights and the corner nav
-    let (left, right) = match (m.compact, shell.mac) {
+    // narrow windows keep the pill clear of the traffic lights, corner nav and custom window buttons
+    let (left, right) = match (m.compact, shell.mac || cfg!(target_os = "android")) {
         (true, true) => (96.0, 16.0),
-        (true, false) => (58.0, 108.0),
+        (true, false) => (58.0, 124.0),
         _ => (24.0, 24.0),
     };
     let bar = row().w_full().justify_center().pad(0.0, right, 0.0, left).child(pill);

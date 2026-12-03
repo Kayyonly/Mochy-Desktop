@@ -75,6 +75,7 @@ pub(crate) struct Hit {
     pub rect: Rect,
     pub full: Rect,
     pub scroll: Option<Axis>,
+    pub passive: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -167,7 +168,11 @@ impl Ui {
         let pointer = self.input.pointer;
         let under = |scroll: Option<Axis>| -> Option<Id> {
             let (x, y) = pointer?;
-            self.hits.iter().rev().find(|h| h.scroll == scroll && h.rect.contains(x, y)).map(|h| h.id)
+            self.hits
+                .iter()
+                .rev()
+                .find(|h| h.scroll == scroll && (scroll.is_some() || !h.passive) && h.rect.contains(x, y))
+                .map(|h| h.id)
         };
         self.hot = under(None);
         let rows = under(Some(Axis::X));
@@ -401,9 +406,19 @@ impl Ui {
         }
     }
 
-    // whether the pointer is over anything that takes clicks, empty window chrome drags the window instead
+    // whether the live pointer is over an interactive box, empty chrome drags the window instead
     pub fn over_anything(&self) -> bool {
-        self.hot.is_some()
+        self.input.pointer.is_some_and(|(x, y)| self.over_interactive_at(x, y))
+    }
+
+    // checks coordinates directly against interactive boxes so quick clicks in the top strip never read stale hover
+    pub fn over_interactive_at(&self, x: f32, y: f32) -> bool {
+        self.hits.iter().rev().any(|h| h.scroll.is_none() && !h.passive && h.rect.contains(x, y))
+    }
+
+    // checks whether coordinates sit over any of the given chrome controls
+    pub fn over_any_of(&self, x: f32, y: f32, ids: &[Id]) -> bool {
+        self.hits.iter().rev().any(|h| h.scroll.is_none() && ids.contains(&h.id) && h.rect.contains(x, y))
     }
 
     // where a box with this id was drawn last frame, whole and unclipped

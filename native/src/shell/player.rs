@@ -7,7 +7,7 @@ use crate::theme::{bold, font, TEXT};
 use crate::transport::{play_glyph, skip_glyph};
 use crate::ui::{col, div, icon, id, row, sub, text, Curve, El, Id, Ui};
 use crate::video::VideoEdgeColors;
-use crate::widgets::{bounce, hover, icon_button};
+use crate::widgets::{bounce, hover};
 use std::f32::consts::PI;
 
 // edge colors drift calmly over this duration and ignore tiny frame to frame changes like the phone's video mode
@@ -178,7 +178,11 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     let pointer = ui.input.pointer;
     shell.fp_last_pointer = pointer;
     let hovering_player = pointer.is_some_and(|(x, y)| x < cw && y > h * 0.62);
-    let hovering_corners = pointer.is_some_and(|(x, y)| (x > w - 220.0 && y > h - 176.0) || (x > w - 90.0 && y < 120.0));
+    let hovering_corners = pointer.is_some_and(|(x, y)| {
+        (x > w - 220.0 && y > h - 176.0)
+            || (x > w - 160.0 && y < 100.0)
+            || (x < 148.0 && y < 100.0)
+    });
     let keep_shown = hovering_player
         || ui.input.down
         || !shell.playing()
@@ -372,14 +376,47 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         ui.render(scene, text_system, col().w_full().h_full().opacity(swap).offset(0.0, 16.0 * (1.0 - swap)).child(list), column);
     }
 
-    // top-right close and bottom-right queue/more buttons softly dim until hovered
-    let corner_alpha = 0.25 + 0.75 * corner_vis;
-    let close = icon_button(ui, id("fp-close"), "close", (16.0, 16.0), 36.0, 0.6).opacity(corner_alpha);
-    // on windows and linux the window's own buttons sit in that corner, so the player's close moves under them
-    let close_y = if shell.mac { 24.0 } else { 76.0 };
-    ui.render(scene, text_system, close, Rect::new(w - 36.0 - 24.0, close_y, 36.0, 36.0));
+    // close and real os fullscreen buttons softly dim until hovered, sitting top-left over the cover on windows and linux so top-right stays clear for window controls
+    let corner_alpha = 0.28 + 0.72 * corner_vis;
+    let close = top_disc(ui, id("fp-close"), "close", false);
+    let can_fullscreen = !cfg!(target_os = "android");
+    if shell.mac {
+        let top_bar = row()
+            .gap(10.0)
+            .opacity(corner_alpha)
+            .child(top_disc(ui, id("fp-fullscreen"), "expand", shell.fullscreen))
+            .child(close);
+        ui.render(scene, text_system, top_bar, Rect::new(w - 82.0 - 24.0, 24.0, 82.0, 36.0));
+    } else if can_fullscreen {
+        let top_bar = row()
+            .gap(10.0)
+            .opacity(corner_alpha)
+            .child(close)
+            .child(top_disc(ui, id("fp-fullscreen"), "expand", shell.fullscreen));
+        ui.render(scene, text_system, top_bar, Rect::new(24.0, 24.0, 82.0, 36.0));
+    } else {
+        ui.render(scene, text_system, close.opacity(corner_alpha), Rect::new(24.0, 24.0, 36.0, 36.0));
+    }
     let corner = corner_buttons(shell, ui).opacity(corner_alpha);
     ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 204.0, 196.0, 180.0));
+}
+
+// round button that stays readable over both bright covers and dark washes
+fn top_disc<'a>(ui: &mut Ui, me: Id, glyph: &'static str, active: bool) -> El<'a> {
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.06, 0.92);
+    let bg = if active { Color::WHITE.with_alpha(0.92) } else { Color::BLACK.with_alpha(0.32).lerp(Color::WHITE.with_alpha(0.24), lit) };
+    let fg = if active { Color::BLACK } else { Color::WHITE.with_alpha(0.88 + 0.12 * lit) };
+    row()
+        .id(me)
+        .size(36.0, 36.0)
+        .radius(18.0)
+        .center()
+        .no_shrink()
+        .bg(bg)
+        .stroke(0.75, Color::WHITE.with_alpha(if active { 0.0 } else { 0.12 + 0.1 * lit }))
+        .scale(press)
+        .child(icon(glyph, 15.0, fg))
 }
 
 // the moving cover's soft copy flipped across the cover's right edge, laid out like the column (square over a flipped stretch), one ramped quad each and no layer

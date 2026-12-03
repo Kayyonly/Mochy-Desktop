@@ -56,6 +56,7 @@ pub struct El<'a> {
     content: Content<'a>,
     children: Vec<El<'a>>,
     id: Option<Id>,
+    passive: bool,
     scroll: Option<(Id, Axis)>,
     layer: Option<Layer>,
 }
@@ -63,7 +64,7 @@ pub struct El<'a> {
 // every box is relatively positioned, so an absolute child sits against its own parent
 pub fn div<'a>() -> El<'a> {
     let style = Style { position: Position::Relative, ..Style::default() };
-    El { style, look: Look::default(), content: Content::None, children: Vec::new(), id: None, scroll: None, layer: None }
+    El { style, look: Look::default(), content: Content::None, children: Vec::new(), id: None, passive: false, scroll: None, layer: None }
 }
 
 // a row with its children centred across it, the way nearly every row is set up
@@ -322,6 +323,14 @@ impl<'a> El<'a> {
 
     pub fn id(mut self, id: Id) -> Self {
         self.id = Some(id);
+        self.passive = false;
+        self
+    }
+
+    // tracks pointer bounds without capturing clicks or blocking window dragging
+    pub fn sensor(mut self, id: Id) -> Self {
+        self.id = Some(id);
+        self.passive = true;
         self
     }
 
@@ -469,7 +478,7 @@ impl Engine {
         }
 
         if let Some(id) = el.id {
-            hits.push(Hit { id, rect: visible, full: placed, scroll: None });
+            hits.push(Hit { id, rect: visible, full: placed, scroll: None, passive: el.passive });
         }
         let mut child_origin = (rect.x, rect.y);
         if let Some((id, axis)) = el.scroll {
@@ -481,7 +490,7 @@ impl Engine {
                 Axis::Y => child_origin.1 -= state.offset,
                 Axis::X => child_origin.0 -= state.offset,
             }
-            hits.push(Hit { id, rect: visible, full: placed, scroll: Some(axis) });
+            hits.push(Hit { id, rect: visible, full: placed, scroll: Some(axis), passive: true });
         }
         let inner_clip = if look.clip { visible } else { clip };
         if !look.clip || !visible.is_empty() {

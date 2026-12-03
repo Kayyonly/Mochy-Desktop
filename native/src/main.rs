@@ -23,7 +23,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 // the window's size and smallest size
 const WINDOW_WIDTH: f32 = 1240.0;
@@ -40,8 +40,9 @@ const RESIZE_EDGE: f32 = 6.0;
 // two presses on the top strip this close together maximise the window
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-// the strip along the top that drags the window, matching finder's 52pt unified toolbar on mac
-const DRAG_STRIP: f32 = if cfg!(target_os = "macos") { 52.0 } else { 44.0 };
+
+// the strip along the top that drags the window anywhere no button sits, covering the full height of the floating pill
+const DRAG_STRIP: f32 = 76.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -97,9 +98,9 @@ struct Running {
     next_wake: Option<Instant>,
     // when the hidden-window playback tick runs next
     next_background: Option<Instant>,
-    // the resize edge under the pointer on a frameless window, and when the top strip was last pressed
+    // the resize edge under the pointer on a frameless window, and when and where the top strip was last pressed
     edge: Option<ResizeDirection>,
-    chrome_pressed: Option<Instant>,
+    chrome_pressed: Option<(Instant, (f32, f32))>,
     close_requested: bool,
     // tells macos the app is busy while music plays, so a hidden window isn't put to sleep
     #[cfg(target_os = "macos")]
@@ -131,6 +132,7 @@ impl ApplicationHandler for App {
         let scale = r.window.scale_factor();
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Moved(_) => r.chrome_pressed = None,
             WindowEvent::Resized(size) => r.resize(size.width, size.height),
             WindowEvent::ScaleFactorChanged { .. } => {
                 let size = r.window.inner_size();
@@ -168,17 +170,38 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 let down = state == ElementState::Pressed;
-                let on_chrome = r.ui.input.pointer.is_some_and(|(_, y)| y < DRAG_STRIP) && !r.ui.over_anything();
-                let edge = r.edge.filter(|_| down);
+                let fullscreen = r.window.fullscreen().is_some();
+                let pointer = r.ui.input.pointer;
+                let on_chrome = !fullscreen
+                    && pointer.is_some_and(|(x, y)| {
+                        let top_chrome = [
+                            ui::id("win-min"),
+                            ui::id("win-max"),
+                            ui::id("win-close"),
+                            ui::id("corner-logo"),
+                            ui::id("corner-toggle"),
+                            ui::id("artist-back"),
+                            ui::id("collection-back"),
+                            ui::id("pane-tab-queue"),
+                            ui::id("pane-tab-lyrics"),
+                            ui::id("pane-close"),
+                        ];
+                        (y < DRAG_STRIP && !r.ui.over_interactive_at(x, y)) || (y < 22.0 && !r.ui.over_any_of(x, y, &top_chrome))
+                    });
+                let edge = r.edge.filter(|_| down && !fullscreen);
                 if let Some(edge) = edge {
                     let _ = r.window.drag_resize_window(edge);
                 } else if down && on_chrome {
-                    // a second press soon after the first maximises, like double-clicking a title bar
-                    let double = r.chrome_pressed.is_some_and(|at| at.elapsed() < DOUBLE_CLICK);
-                    r.chrome_pressed = Some(Instant::now());
+                    let pos = pointer.unwrap_or((0.0, 0.0));
+                    // a second quick press in the same spot maximises, while a drag resets chrome_pressed on window move
+                    let double = r.chrome_pressed.is_some_and(|(at, prev)| {
+                        at.elapsed() < DOUBLE_CLICK && (pos.0 - prev.0).hypot(pos.1 - prev.1) < 6.0
+                    });
                     if double && !cfg!(target_os = "macos") {
+                        r.chrome_pressed = None;
                         r.window.set_maximized(!r.window.is_maximized());
                     } else {
+                        r.chrome_pressed = Some((Instant::now(), pos));
                         let _ = r.window.drag_window();
                     }
                 } else {
@@ -198,6 +221,19 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(m) => r.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                // f11 on desktop and ctrl+cmd+f on mac toggle real os fullscreen even while typing in a field
+                if !event.repeat && !cfg!(target_os = "android") {
+                    let toggle_fs = match &event.logical_key {
+                        Key::Named(NamedKey::F11) => true,
+                        Key::Character(c) if cfg!(target_os = "macos") && r.modifiers.super_key() && r.modifiers.control_key() && c.eq_ignore_ascii_case("f") => true,
+                        _ => false,
+                    };
+                    if toggle_fs {
+                        toggle_fullscreen(&r.window);
+                        r.dirty = true;
+                        return;
+                    }
+                }
                 // the mac's command key, ctrl everywhere else
                 let cmd = if cfg!(target_os = "macos") { r.modifiers.super_key() } else { r.modifiers.control_key() };
                 if r.ui.has_focus() {
@@ -382,9 +418,11 @@ impl Running {
 
     // a frameless window resizes from its edges, the pointer changes over them and a press there starts the resize
     fn update_edge(&mut self, x: f32, y: f32) {
-        // the maximised flag is read once a frame, since asking the window on every mouse move can be a round trip to the display server
-        if cfg!(target_os = "macos") || self.shell.maximized {
-            self.edge = None;
+        // the maximised and fullscreen flags are read once a frame so mouse moves never query the display server
+        if cfg!(target_os = "macos") || cfg!(target_os = "android") || self.shell.maximized || self.shell.fullscreen {
+            if self.edge.take().is_some() {
+                self.window.set_cursor(CursorIcon::Default);
+            }
             return;
         }
         let size = self.window.inner_size();
@@ -460,9 +498,18 @@ impl Running {
         self.gpu.queue.present(frame);
         self.shell.end_frame(&mut self.renderer);
         self.shell.maximized = self.window.is_maximized();
+        self.shell.fullscreen = self.window.fullscreen().is_some();
         match self.shell.window_request.take() {
             Some(shell::WindowRequest::Minimize) => self.window.set_minimized(true),
-            Some(shell::WindowRequest::ToggleMaximize) => self.window.set_maximized(!self.window.is_maximized()),
+            Some(shell::WindowRequest::ToggleMaximize) => {
+                if self.window.fullscreen().is_some() {
+                    self.window.set_fullscreen(None);
+                } else {
+                    self.window.set_maximized(!self.window.is_maximized());
+                }
+            }
+            Some(shell::WindowRequest::ToggleFullscreen) => toggle_fullscreen(&self.window),
+            Some(shell::WindowRequest::ExitFullscreen) => self.window.set_fullscreen(None),
             Some(shell::WindowRequest::Close) => self.close_requested = true,
             None => {}
         }
@@ -480,6 +527,15 @@ impl Running {
         } else {
             self.next_wake = None;
         }
+    }
+}
+
+// switches the window into real os fullscreen (native space on mac, borderless monitor fill on windows and linux)
+fn toggle_fullscreen(window: &Window) {
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+    } else {
+        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
     }
 }
 

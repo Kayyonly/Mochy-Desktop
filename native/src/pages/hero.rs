@@ -567,8 +567,8 @@ impl Hero {
         })
         .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
 
-        // the text layers, during a slide the outgoing and incoming words push across the full width at full brightness
-        let mut container = div().id(id("home-hero")).w_full().h(hero_h).no_shrink().bg(Color::BLACK).clip().child(stage);
+        // passive sensor lets hero swipes and hover pause work without blocking window dragging across the top bar
+        let mut container = div().sensor(id("home-hero")).w_full().h(hero_h).no_shrink().bg(Color::BLACK).clip().child(stage);
 
         // clickable gacha reel hitbox on the right half when gacha is settled
         if self.cards.get(active_idx).is_some_and(|c| c.kind == CardKind::Gacha) && slide_info.is_none() {
