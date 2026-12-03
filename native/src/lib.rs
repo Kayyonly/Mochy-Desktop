@@ -50,6 +50,9 @@ const POST_FRAME_POLL_DELAY: Duration = Duration::from_millis(150);
 // on linux a redraw still missing this long after it was asked for means wayland stopped sending frames to a minimised window
 const FRAME_STALL: Duration = Duration::from_millis(250);
 
+// an unfocused window, or one drawn on the cpu by a software renderer, keeps animating at 30 fps instead of the screen's full rate
+const CAPPED_FRAME: Duration = Duration::from_millis(33);
+
 // how close to the window's edge the pointer has to be to resize a window that has no frame of its own
 const RESIZE_EDGE: f32 = 6.0;
 
@@ -159,6 +162,8 @@ struct Running {
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     gpu: gfx::Gpu,
+    // no graphics card was usable, so every frame is drawn by the cpu (llvmpipe and friends)
+    software: bool,
     renderer: gfx::Renderer,
     text: gfx::TextSystem,
     scene: gfx::Scene,
@@ -636,6 +641,7 @@ impl Running {
             window: Some(window),
             surface: Some(surface),
             config,
+            software: gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             gpu,
             renderer,
             text,
@@ -941,19 +947,29 @@ impl Running {
             return;
         }
 
-        if ui_moving || self.close_requested {
+        if self.close_requested {
             self.dirty = true;
             self.next_wake = None;
-        } else if let Some(delay) = self.shell.next_wakeup(&self.ui, lh, time) {
-            if delay.is_zero() {
-                self.dirty = true;
-                self.next_wake = None;
-            } else {
-                self.next_wake = Some(Instant::now() + delay);
-            }
-        } else {
-            self.next_wake = None;
+            return;
         }
+        let delay = if ui_moving { Some(Duration::ZERO) } else { self.shell.next_wakeup(&self.ui, lh, time) };
+        match delay {
+            // lyrics ask for every frame even while unfocused, so the cap counts from when this frame started
+            Some(delay) if delay.is_zero() => match self.frame_cap() {
+                Some(cap) => self.next_wake = Some(now + cap),
+                None => {
+                    self.dirty = true;
+                    self.next_wake = None;
+                }
+            },
+            Some(delay) => self.next_wake = Some(Instant::now() + delay),
+            None => self.next_wake = None,
+        }
+    }
+
+    // how often live motion may draw when it shouldn't run at the screen's full rate, none when it can
+    fn frame_cap(&self) -> Option<Duration> {
+        (self.software || self.shell.is_restricted()).then_some(CAPPED_FRAME)
     }
 
     // carries out what the shell asked of the window, from a button, a shortcut, the tray or mpris
