@@ -26,6 +26,9 @@ pub struct Input {
     pub enter: bool,
     pub escape: bool,
     pub paste: bool,
+    pub select_all: bool,
+    pub copy: bool,
+    pub cut: bool,
 }
 
 impl Input {
@@ -87,5 +90,8 @@ impl Input {
         self.enter = false;
         self.escape = false;
         self.paste = false;
+        self.select_all = false;
+        self.copy = false;
+        self.cut = false;
     }
 }

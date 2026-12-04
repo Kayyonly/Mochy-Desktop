@@ -20,6 +20,7 @@ pub use layout::{col, div, icon, image, paint, row, text, text_paint, El, Painte
 use crate::gfx::{Rect, Scene, TextSystem};
 use std::any::Any;
 use std::collections::HashMap;
+use std::ops::Range;
 
 pub type Id = u64;
 
@@ -101,6 +102,7 @@ pub struct Ui {
     active: Option<Id>,
     clicked: Option<Id>,
     focused: Option<Id>,
+    selected_text: Option<Id>,
     // what a right click landed on this frame
     context: Option<Id>,
     // a sideways two finger swipe nothing else took, how far it's gone, when it last moved, and whether it already went back
@@ -142,6 +144,7 @@ impl Ui {
             active: None,
             clicked: None,
             focused: None,
+            selected_text: None,
             context: None,
             swipe: 0.0,
             swipe_at: 0.0,
@@ -190,6 +193,7 @@ impl Ui {
             self.active = self.hot;
             if self.focused.is_some() && self.hot != self.focused {
                 self.focused = None;
+                self.selected_text = None;
             }
         }
         if self.input.released {
@@ -287,10 +291,12 @@ impl Ui {
 
     pub fn focus(&mut self, id: Id) {
         self.focused = Some(id);
+        self.selected_text = None;
     }
 
     pub fn blur(&mut self) {
         self.focused = None;
+        self.selected_text = None;
     }
 
     pub fn is_focused(&self, id: Id) -> bool {
@@ -301,44 +307,77 @@ impl Ui {
         self.focused.is_some()
     }
 
-    // focus, typing, backspace, paste and enter for a one line text field, giving back whether it changed and whether it was submitted
+    pub(crate) fn text_is_selected(&self, id: Id) -> bool {
+        self.selected_text == Some(id)
+    }
+
+    // focus, selection edits and enter for a one line text field, giving back whether it changed and whether it was submitted
     pub fn edit_text(&mut self, id: Id, value: &mut String, max_len: usize, digits_only: bool) -> (bool, bool) {
         if self.active == Some(id) && self.input.pressed {
             self.focused = Some(id);
+            self.selected_text = None;
         }
         if self.focused != Some(id) {
             return (false, false);
         }
         if self.input.escape {
-            self.focused = None;
+            self.blur();
             return (false, false);
         }
-        let mut changed = false;
-        if self.input.backspace && value.pop().is_some() {
-            changed = true;
-        }
-        let mut append = |s: &str| {
-            for ch in s.chars() {
-                if ch.is_control() {
-                    continue;
-                }
-                if digits_only && !ch.is_ascii_digit() {
-                    continue;
-                }
-                if value.chars().count() >= max_len {
-                    break;
-                }
-                value.push(ch);
-                changed = true;
-            }
+
+        let mut selected = if self.selected_text == Some(id) {
+            select_all_range(value)
+        } else {
+            None
         };
+        if self.input.select_all {
+            selected = select_all_range(value);
+            self.selected_text = selected.as_ref().map(|_| id);
+        }
+
+        let mut changed = false;
+
+        #[cfg(not(target_os = "android"))]
+        if self.input.copy || self.input.cut {
+            if let Some(range) = selected.clone() {
+                let copied = crate::system::copy_text(value[range.clone()].to_string());
+                if self.input.cut && copied {
+                    let edited = apply_text_edit(value, Some(range), "", usize::MAX, false);
+                    changed |= edited != *value;
+                    *value = edited;
+                    selected = None;
+                    self.selected_text = None;
+                }
+            }
+        }
+
+        if self.input.backspace {
+            let edited = backspaced_text(value, selected.clone());
+            if edited != *value {
+                *value = edited;
+                changed = true;
+                selected = None;
+                self.selected_text = None;
+            }
+        }
         if !self.input.typed.is_empty() {
             let typed = std::mem::take(&mut self.input.typed);
-            append(&typed);
+            let edited = apply_text_edit(value, selected.clone(), &typed, max_len, digits_only);
+            changed |= edited != *value;
+            *value = edited;
+            if selected.is_some() {
+                selected = None;
+                self.selected_text = None;
+            }
         }
         if self.input.paste {
             if let Some(text) = crate::system::paste_text() {
-                append(&text);
+                let edited = apply_text_edit(value, selected.clone(), &text, max_len, digits_only);
+                changed |= edited != *value;
+                *value = edited;
+                if selected.is_some() {
+                    self.selected_text = None;
+                }
             }
         }
         let submitted = self.input.enter;
@@ -517,9 +556,73 @@ impl Ui {
     }
 }
 
+fn select_all_range(value: &str) -> Option<Range<usize>> {
+    (!value.is_empty()).then_some(0..value.len())
+}
+
+fn apply_text_edit(
+    value: &str,
+    selected: Option<Range<usize>>,
+    inserted: &str,
+    max_len: usize,
+    digits_only: bool,
+) -> String {
+    let range = selected.unwrap_or(value.len()..value.len());
+    let prefix = &value[..range.start];
+    let suffix = &value[range.end..];
+    let available = max_len.saturating_sub(prefix.chars().count() + suffix.chars().count());
+    let insertion: String = inserted
+        .chars()
+        .filter(|ch| !ch.is_control() && (!digits_only || ch.is_ascii_digit()))
+        .take(available)
+        .collect();
+    format!("{prefix}{insertion}{suffix}")
+}
+
+fn backspaced_text(value: &str, selected: Option<Range<usize>>) -> String {
+    let selected = selected.or_else(|| {
+        value
+            .char_indices()
+            .next_back()
+            .map(|(start, ch)| start..start + ch.len_utf8())
+    });
+    apply_text_edit(value, selected, "", usize::MAX, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_replaces_selected_text() {
+        assert_eq!(apply_text_edit("hello", Some(1..4), "i", 80, false), "hio");
+    }
+
+    #[test]
+    fn empty_insertion_deletes_selected_text() {
+        assert_eq!(apply_text_edit("hello", Some(1..4), "", 80, false), "ho");
+    }
+
+    #[test]
+    fn paste_replaces_selected_text() {
+        assert_eq!(
+            apply_text_edit("search", Some(0..6), "music", 80, false),
+            "music"
+        );
+    }
+
+    #[test]
+    fn selecting_all_empty_text_has_no_range() {
+        assert_eq!(select_all_range(""), None);
+    }
+
+    #[test]
+    fn selection_ranges_are_utf8_safe() {
+        let value = "café 🎵";
+        let selection = select_all_range(value);
+        assert_eq!(selection, Some(0..value.len()));
+        assert_eq!(apply_text_edit(value, selection, "曲", 80, false), "曲");
+    }
 
     #[test]
     fn smoothed_trackpad_swipes_still_trigger_back_and_mouse_wheels_do_not() {

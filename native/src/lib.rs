@@ -436,6 +436,23 @@ impl ApplicationHandler for App {
                             r.dirty = true;
                             return;
                         }
+                        Key::Character(c) if cmd && c.eq_ignore_ascii_case("a") => {
+                            r.ui.input.select_all = true;
+                            r.dirty = true;
+                            return;
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        Key::Character(c) if cmd && c.eq_ignore_ascii_case("c") => {
+                            r.ui.input.copy = true;
+                            r.dirty = true;
+                            return;
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        Key::Character(c) if cmd && c.eq_ignore_ascii_case("x") => {
+                            r.ui.input.cut = true;
+                            r.dirty = true;
+                            return;
+                        }
                         Key::Character(c) if cmd && c == "," && !event.repeat => {
                             r.ui.blur();
                             if r.shell.shortcut(",", true, r.modifiers.alt_key()) {
