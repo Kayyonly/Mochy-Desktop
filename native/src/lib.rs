@@ -14,7 +14,11 @@ mod shell;
 mod system;
 mod theme;
 mod transport;
+mod tray_types;
 #[cfg(target_os = "linux")]
+mod tray;
+#[cfg(windows)]
+#[path = "tray_windows.rs"]
 mod tray;
 mod ui;
 mod video;
@@ -193,7 +197,7 @@ struct Running {
     edge: Option<ResizeDirection>,
     chrome_pressed: Option<(Instant, (f32, f32))>,
     close_requested: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     tray: TrayWindow,
     // the finger on the glass, on a touch screen
     finger: Option<Finger>,
@@ -203,7 +207,7 @@ struct Running {
 }
 
 // the window hidden to the tray, and its size and maximised state for bringing it back the way it was
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Default)]
 struct TrayWindow {
     hidden: bool,
@@ -298,7 +302,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 r.focused = focused;
                 if focused {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     r.shell.set_tray_window_visible(true);
                     r.unfocused_since = None;
                     r.surface_occluded = false;
@@ -512,7 +516,7 @@ impl ApplicationHandler for App {
             r.frame_stalled = true;
         }
         r.sync_background_state();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(token) = r.tray.pending_show.take() {
             r.show_window(event_loop, token);
         }
@@ -630,9 +634,10 @@ impl Running {
         let text = gfx::TextSystem::new_fast(wake.clone());
         let mut renderer = gfx::Renderer::new(&gpu, &text);
         let shell = shell::Shell::new(&gpu, &mut renderer, wake)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let shell = {
             let mut shell = shell;
+            #[cfg(target_os = "linux")]
             shell.start_mpris();
             shell.start_tray();
             shell
@@ -668,7 +673,7 @@ impl Running {
             edge: None,
             chrome_pressed: None,
             close_requested: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             tray: TrayWindow::default(),
             finger: None,
             #[cfg(target_os = "macos")]
@@ -677,18 +682,18 @@ impl Running {
     }
 
     fn is_hidden(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let in_tray = self.tray.hidden;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let in_tray = false;
         self.window.is_none() || self.surface.is_none() || self.os_occluded || self.surface_occluded || self.minimized || self.frame_stalled || in_tray
     }
 
     // a tray show waiting for the event loop, which is the only thing that can build a window
     fn show_pending(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let pending = self.tray.pending_show.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let pending = false;
         pending
     }
@@ -981,11 +986,11 @@ impl Running {
                     self.close_requested = true;
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             (shell::WindowRequest::Quit, _) => self.close_requested = true,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             (shell::WindowRequest::Hide, _) => self.hide_to_tray(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             (shell::WindowRequest::Show, _) => self.tray.pending_show = Some(self.shell.take_tray_activation_token()),
             // the rest come from buttons drawn on the window, so there's always one to act on
             (_, None) => {}
@@ -1004,7 +1009,7 @@ impl Running {
 
     // closing hides the window to the tray instead when that's turned on, true when it did
     fn close_to_tray(&mut self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.shell.should_close_to_tray() {
             self.hide_to_tray();
             return true;
@@ -1013,7 +1018,7 @@ impl Running {
     }
 
     // hides the window and keeps the music going, and wayland, which can't hide a window, has it destroyed and rebuilt on show
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn hide_to_tray(&mut self) {
         let Some(window) = self.window.take() else { return };
         self.remember_window(&window);
@@ -1024,10 +1029,16 @@ impl Running {
         self.frame_stalled = false;
         self.next_wake = None;
         self.tray.hidden = true;
+        #[cfg(target_os = "linux")]
         if is_wayland(&window) {
             // the surface goes first so wgpu lets go of the wayland surface before the window under it is destroyed
             self.surface = None;
         } else {
+            window.set_visible(false);
+            self.window = Some(window);
+        }
+        #[cfg(windows)]
+        {
             window.set_visible(false);
             self.window = Some(window);
         }
@@ -1036,9 +1047,21 @@ impl Running {
     }
 
     // brings the window back from the tray or a minimise, building a new one where wayland's had to go
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn show_window(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (event_loop, token);
         if let Some(window) = self.window.clone() {
+            #[cfg(windows)]
+            {
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.focus_window();
+                self.shown();
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            {
             let wayland = is_wayland(&window);
             // a minimised wayland window can't take focus, but a new one carrying the tray's activation token can
             if !(wayland && self.frame_stalled && token.is_some()) {
@@ -1054,7 +1077,10 @@ impl Running {
             self.remember_window(&window);
             self.surface = None;
             self.window = None;
+            }
         }
+        #[cfg(target_os = "linux")]
+        {
         let mut attrs = window_attributes().with_maximized(self.tray.maximized);
         if let Some(size) = self.tray.size {
             attrs = attrs.with_inner_size(size);
@@ -1072,10 +1098,11 @@ impl Running {
         }
         self.last_frame = Instant::now();
         self.shown();
+        }
     }
 
     // the window is on screen again, so drawing picks up where it left off
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn shown(&mut self) {
         self.tray.hidden = false;
         self.minimized = false;
@@ -1090,7 +1117,7 @@ impl Running {
     }
 
     // the size and maximised state to rebuild the window with, the unmaximised size so restoring later still works
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn remember_window(&mut self, window: &Window) {
         self.tray.maximized = window.is_maximized();
         let size = window.inner_size();

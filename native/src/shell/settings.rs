@@ -951,7 +951,7 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
     }
 
     let group = card_group().child(r_data).child(row_divider()).child(r_bg).child(row_divider()).child(r_exp);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let group = tray_rows(shell, ui, dirty, group);
 
     col()
@@ -961,7 +961,7 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
 }
 
 // keep playing in the tray, and the gnome top bar buttons when gnome is the desktop
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn tray_rows<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, group: El<'a>) -> El<'a> {
     let close_to_tray = crate::shell::settings_prefs::close_to_tray_enabled(&shell.settings);
     let (r_tray, f_tray) = toggle_row(ui, id("bh-tray"), Some("winMin"), "Keep playing in tray when closed", close_to_tray);
@@ -970,6 +970,12 @@ fn tray_rows<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, group: El<'a>
         *dirty = true;
     }
     let group = group.child(row_divider()).child(r_tray);
+    #[cfg(windows)]
+    {
+        return group;
+    }
+    #[cfg(target_os = "linux")]
+    {
     if !crate::gnome_panel::is_gnome_session() {
         return group;
     }
@@ -989,6 +995,7 @@ fn tray_rows<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, group: El<'a>
         *dirty = true;
     }
     group.child(row_divider()).child(r_bar)
+    }
 }
 
 // customisation

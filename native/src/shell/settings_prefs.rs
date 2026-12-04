@@ -353,7 +353,7 @@ pub(crate) fn canvas_background_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["nowPlaying", "canvasBackground"], true)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn close_to_tray_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["behavior", "closeToTray"], true)
 }

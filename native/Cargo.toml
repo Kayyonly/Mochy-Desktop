@@ -53,6 +53,9 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 # the exe's icon in explorer and the taskbar
 winresource = { version = "0.1", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28.0"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # pure-rust d-bus for the mpris media controls, on zbus 5 so it shares one copy with the tray
 zbus = { version = "5", default-features = false, features = ["tokio"] }

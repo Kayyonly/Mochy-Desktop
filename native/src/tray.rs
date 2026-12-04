@@ -13,29 +13,7 @@ const MOCHY_TRAY_SVG: &str = include_str!("../assets/icons/mochy.svg");
 
 static TRAY_ICONS: LazyLock<Vec<Icon>> = LazyLock::new(decode_tray_icons);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TrayCommand {
-    ShowWindow(Option<String>),
-    HideWindow,
-    ToggleWindow(Option<String>),
-    PlayPause,
-    Next,
-    Previous,
-    Quit,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TraySnapshot {
-    pub window_visible: bool,
-    pub playing: bool,
-    pub has_track: bool,
-    pub track_label: String,
-    pub can_next: bool,
-    pub can_prev: bool,
-    pub can_control: bool,
-    // the tray icon hides itself while the gnome top bar buttons already show mochy in the panel
-    pub hide_icon: bool,
-}
+pub use crate::tray_types::{TrayCommand, TraySnapshot};
 
 pub struct TrayService {
     cmd_rx: mpsc::UnboundedReceiver<TrayCommand>,

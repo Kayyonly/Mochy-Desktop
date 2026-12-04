@@ -1,14 +1,18 @@
-// the shell's side of the linux tray icon and the optional gnome top bar buttons, so closing the window can keep the music going
+// the shell's side of the desktop tray icon and the optional gnome top bar buttons, so closing the window can keep the music going
 
 use super::{settings_prefs, Shell, WindowRequest};
+#[cfg(target_os = "linux")]
 use crate::gnome_panel::{GnomePanel, SyncMode};
 use crate::tray::{TrayCommand, TrayService, TraySnapshot};
 
 pub(crate) struct TrayState {
     service: Option<TrayService>,
+    #[cfg(target_os = "linux")]
     gnome_panel: GnomePanel,
+    #[cfg(target_os = "linux")]
     panel_extension_active: bool,
     // the top bar setting is applied once, when the saved settings first arrive
+    #[cfg(target_os = "linux")]
     synced_top_bar_pref: bool,
     // the token the tray handed over with a show, so wayland lets the window take focus
     activation_token: Option<String>,
@@ -18,13 +22,25 @@ pub(crate) struct TrayState {
 
 impl Default for TrayState {
     fn default() -> Self {
-        Self { service: None, gnome_panel: GnomePanel::new(), panel_extension_active: false, synced_top_bar_pref: false, activation_token: None, window_visible: false, last_sent: None }
+        Self {
+            service: None,
+            #[cfg(target_os = "linux")]
+            gnome_panel: GnomePanel::new(),
+            #[cfg(target_os = "linux")]
+            panel_extension_active: false,
+            #[cfg(target_os = "linux")]
+            synced_top_bar_pref: false,
+            activation_token: None,
+            window_visible: false,
+            last_sent: None,
+        }
     }
 }
 
 impl Shell {
     pub fn start_tray(&mut self) {
         self.tray.window_visible = true;
+        #[cfg(target_os = "linux")]
         self.tray.gnome_panel.sync(SyncMode::ProbeOnly, self.wake.clone());
         let initial = self.tray_snapshot();
         self.tray.last_sent = Some(initial.clone());
@@ -40,16 +56,19 @@ impl Shell {
         self.tray.activation_token.take()
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn top_bar_extension_active(&self) -> bool {
         self.tray.panel_extension_active
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn set_top_bar_controls(&mut self, enable: bool) {
         self.tray.synced_top_bar_pref = true;
         self.tray.gnome_panel.sync(SyncMode::SetEnabled(enable), self.wake.clone());
     }
 
     // turns the top bar buttons back on at startup for someone who had them on, once the saved settings land
+    #[cfg(target_os = "linux")]
     pub(crate) fn sync_top_bar_pref_once(&mut self) {
         if self.tray.service.is_none() || self.tray.synced_top_bar_pref {
             return;
@@ -67,6 +86,8 @@ impl Shell {
 
     // picks up the top bar extension's state and runs what the tray menu asked for
     pub(crate) fn poll_tray(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
         let updates: Vec<_> = self.tray.gnome_panel.poll_updates().collect();
         let mut panel_changed = false;
         for update in updates {
@@ -80,6 +101,7 @@ impl Shell {
         }
         if panel_changed {
             self.sync_tray();
+        }
         }
         let Some(service) = self.tray.service.as_mut() else { return };
         let cmds: Vec<TrayCommand> = service.poll_commands().collect();
@@ -133,7 +155,10 @@ impl Shell {
             can_next: self.can_go_next(),
             can_prev: has_track,
             can_control: !self.profiles.gate,
+            #[cfg(target_os = "linux")]
             hide_icon: self.tray.panel_extension_active,
+            #[cfg(windows)]
+            hide_icon: false,
         }
     }
 }

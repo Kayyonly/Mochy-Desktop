@@ -25,11 +25,11 @@ pub enum WindowRequest {
     ExitFullscreen,
     Close,
     // the tray icon shows or hides the window, and quits even when closing only hides to the tray
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Show,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Hide,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Quit,
 }
 
